@@ -156,7 +156,7 @@ class Job:
 EDITS = ("turn", "crop", "start", "end", "parts")
 
 # Not possible for HDR video.
-STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding")
+STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color")
 
 
 class Preview:
@@ -170,11 +170,12 @@ class Preview:
         self.size = (0, 0)
         self.models: list[dict] = []
         self.found: object = None
+        self.hybrid = False          # an HDR clip uses hybrid log-gamma instead of PQ
 
     def view(self) -> dict:
         return {"id": self.id, "state": self.state, "message": self.message, "error": self.error,
                 "width": self.size[0], "height": self.size[1], "files": list(self.files),
-                "models": self.models, "found": self.found}
+                "models": self.models, "found": self.found, "hybrid": self.hybrid}
 
 
 class App:
@@ -562,20 +563,18 @@ class App:
                 message(f"Rendering clip, {p.done} of {p.total} frames" if p.done else p.message)
 
             target = self.scratch / f"{preview.id}.{'mov' if codec else 'mp4'}"
-            pair = tuple(self.scratch / f"{preview.id}-{name}.mp4" for name in ("before", "after"))
+            bright = self.scratch / f"{preview.id}-hdr.mp4"
             try:
                 pipeline.process(info, target, settings, on_progress=progress, cancel=preview.cancel, compare="ffv1" if codec else "h264")
                 preview.size = pipeline.output_size(info, settings)
-                if not codec:
-                    preview.files["clip"] = ("video/mp4", target.read_bytes())
-                    return
-                message("Preparing HDR")
-                if not ffmpeg.split_comparison(target, pair, info, codec, peak, preview.cancel.is_set):
-                    raise Cancelled
-                for name, path in zip(("before", "after"), pair):
-                    preview.files[name] = ("video/mp4", path.read_bytes())
+                if codec:
+                    message("Preparing HDR")
+                    if not ffmpeg.hdr_comparison(target, bright, info, codec, peak, preview.cancel.is_set):
+                        raise Cancelled
+                    preview.hybrid = info.color_transfer == "arib-std-b67"
+                preview.files["clip"] = ("video/mp4", (bright if codec else target).read_bytes())
             finally:
-                for path in (target, *pair):
+                for path in (target, bright):
                     path.unlink(missing_ok=True)
         else:
             message("Processing frame")

@@ -356,7 +356,7 @@ def test_preview_in_hdr(call, clip):
         from upres import hdr
         assert picture.dtype == np.uint16 and abs(picture.max() / 65535 - hdr.pq(brightest)) < 0.02
     films = preview(0.2)
-    assert set(films) == {"before", "after"} and all(b"ftyp" in f[:12] and b"av01" in f for f in films.values())
+    assert set(films) == {"clip"} and b"ftyp" in films["clip"][:12] and b"av01" in films["clip"]
     assert set(preview(0, hdr="off")) == {"before", "after"} and b"cICP" not in preview(0, hdr="off")["after"][:60]
 
 

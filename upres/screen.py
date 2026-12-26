@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
 import cv2
 import numpy as np
 
-from . import ffmpeg
+from . import ffmpeg, screenlight
 from .color import is_cut, layout
 from .temporal import _to_integer
 
@@ -345,8 +347,11 @@ class _Bands:
             return out
         # The median, ignoring what is not useful, which sorts to the end.
         ordered = np.sort(np.where(useful[..., None], change, np.inf)[enough], axis=1)
-        middle = useful.sum(axis=1)[enough][:, None, None] // 2
-        out[enough] = np.take_along_axis(ordered, np.repeat(middle, 3, axis=2), axis=1)[:, 0]
+        many = useful.sum(axis=1)[enough]
+        low, middle, high = (np.take_along_axis(ordered, np.repeat((many * part // 4)[:, None, None], 3, axis=2), axis=1)[:, 0] for part in (1, 2, 3))
+        # Light changes a whole line alike. If its parts change very differently, that is the film.
+        alike, apart = float((middle ** 2).mean()), float(((high - low) ** 2).mean())
+        out[enough] = middle * (alike / (alike + 0.5 * apart + 1e-9))
         lines = np.arange(self.LINES)
         for c in range(3):                                # carry on into lines that are too dark to judge
             out[:, c] = np.interp(lines, lines[enough], out[enough, c])
@@ -365,7 +370,13 @@ class _Bands:
         both = [np.array(v, np.float32).reshape(-1, self.LINES, 3) for v in (self.rows, self.columns)]
         uneven = [np.abs(v - v.mean(axis=1, keepdims=True)).mean() if v.size else 0.0 for v in both]
         axis = int(uneven[1] > 1.3 * uneven[0])
-        return axis, both[axis]
+        lines = both[axis]
+        if len(lines):
+            # Flicker is about as strong all the time. What goes far beyond the calm moments is action in the film.
+            strength = np.sqrt((lines ** 2).mean(axis=(1, 2)))
+            most = 2.5 * np.percentile(strength, 20)
+            lines = lines * np.minimum(1, most / np.maximum(strength, 1e-6))[:, None, None].astype(np.float32)
+        return axis, lines
 
 
 def _soften(lines: np.ndarray) -> np.ndarray:
@@ -413,6 +424,56 @@ class Correction:
                 gain = gain[:, None] if axis == 0 else gain[None]
                 frame = _to_integer(frame.astype(np.float32) * gain, frame.dtype)
         return self.flat(index, frame)
+
+
+_lights: dict[tuple, screenlight.Light | None] = {}
+MOMENTS = 60
+
+
+def light(info: ffmpeg.VideoInfo, corners: str, follow: bool, on_progress: Callable[[float], None] = lambda _d: None) -> screenlight.Light | None:
+    """Study the light and colors of a filmed screen at moments from all over the video."""
+    try:
+        state = os.stat(info.path)
+        key = (repr(info), state.st_mtime_ns, state.st_size, corners, follow)
+    except OSError:
+        key = None
+    if key in _lights:
+        return _lights[key]
+    marks = Marks.parse(corners) if corners else None
+    count = max(1, min(MOMENTS, int(info.duration * float(info.fps))))
+
+    def look(index: int) -> np.ndarray | None:
+        time = info.duration * (index + 0.5) / count
+        decoder = ffmpeg.Decoder(info, ffmpeg.Cleanup(), start=time, duration=1.5 / float(info.fps), small_width=min(WIDTH // 2, info.width))
+        try:
+            frame = next(iter(decoder), None)
+        finally:
+            decoder.close()
+        if frame is None or not marks:
+            return frame
+        places = marks.corners
+        if follow:
+            places, fit = places * frame.shape[1::-1] - 0.5, 0.0
+            for reach in (0.06, 0.03, 0.012):
+                places, fit = _adjust(_smooth_grey(frame), places, reach * frame.shape[1])
+            places = (places + 0.5) / frame.shape[1::-1]
+            if fit < 0.35 or np.abs(places - marks.corners).max() > 0.12:
+                places = marks.corners
+        # Stay clear of the edge, where the dark wall shines in.
+        return flatten(frame, places + (places.mean(axis=0) - places) * 0.03, (320, 180))
+
+    samples = []
+    with ThreadPoolExecutor(4) as pool:
+        for done, frame in enumerate(pool.map(look, range(count)), 1):
+            on_progress(done / count)
+            if frame is not None:
+                samples.append(frame)
+    found = screenlight.measure(samples)
+    if key:
+        while len(_lights) > 20:
+            _lights.pop(next(iter(_lights)))
+        _lights[key] = found
+    return found
 
 
 def measure(info: ffmpeg.VideoInfo, frames: Iterable[np.ndarray], fps: float, *, corners: str, shape: str,

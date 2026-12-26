@@ -1,3 +1,5 @@
+import { HdrView, prepare as prepareHdr } from "./hdr.js";
+
 const $ = (id) => document.getElementById(id);
 const form = $("settings");
 const canvas = $("canvas");
@@ -10,7 +12,7 @@ let defaultFolder = "";
 let edits = null;   // what is cut, cropped and turned in the open video, see newEdits
 let common = {};    // the settings for all parts that have none of their own
 let preview = null; // id of the preview being computed
-let shown = null;   // { before, after, stacked, width, height } currently on the canvas
+let shown = null;   // { before, after, stacked, hdr, layers, width, height } currently on the canvas
 let holding = false;
 let filmed = null;  // a filmed screen: { corners: [[x, y], ...], time, width, height }
 let cornering = false; // whether its corners are being placed
@@ -62,7 +64,7 @@ for (const box of document.querySelectorAll("[data-slider]")) {
 
 const colorNames = [...document.querySelectorAll("#color [data-slider]")].map((box) => box.dataset.slider);
 
-const standardOnly = [...colorNames, "faces", "banding"]; // not available for HDR video
+const standardOnly = [...colorNames, "faces", "banding", "screen_color"]; // not available for HDR video
 
 /** What the controls say, whether or not it applies to the open video. */
 function formValues() {
@@ -88,7 +90,7 @@ function fitting(values) {
     for (const name of standardOnly) out[name] = 0;
     out.hdr = "off";
   }
-  if (!filmed) Object.assign(out, { banding: 0, shape: "auto", follow: true });
+  if (!filmed) Object.assign(out, { banding: 0, screen_color: 0, shape: "auto", follow: true });
   else if (out.follow) out.stabilize = 0;
   return out;
 }
@@ -201,7 +203,7 @@ function refreshSettings() {
   $("screen-toggle").textContent = filmed ? "Remove" : "Set up";
   $("screen-body").hidden = !filmed;
   $("corners-edit").textContent = cornering ? "Done" : "Adjust corners";
-  form.elements.banding.disabled = Boolean(media?.hdr);
+  form.elements.banding.disabled = form.elements.screen_color.disabled = Boolean(media?.hdr);
   form.elements.stabilize.disabled = Boolean(filmed && settings.follow);
 
   $("color").disabled = Boolean(media?.hdr);
@@ -593,15 +595,17 @@ function draw() {
   if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
   ctx.clearRect(0, 0, width, height);
   if (!shown) { $("layers").hidden = true; return; }
+  const inHdr = [];
   const area = layout();
   ctx.imageSmoothingEnabled = area.scale < 3; // show individual pixels when zoomed far in
   ctx.imageSmoothingQuality = "high";
 
   $("layers").hidden = !shown.layers;
-  if (shown.layers) for (const layer of Object.values(shown.layers)) layer.style.visibility = "hidden";
+  if (shown.layers && !shown.hdr) for (const layer of Object.values(shown.layers)) layer.style.visibility = "hidden";
   const picture = (which, offset, from, to) => {
+    if (shown.hdr) return inHdr.push({ after: which === "after", x: offset + area.x, y: area.y, w: area.w, h: area.h, from, to });
     if (shown.layers) {
-      // The browser shows these itself, because a canvas cannot hold HDR.
+      // The browser shows these itself, because this canvas cannot hold HDR.
       const x = offset + area.x, layer = shown.layers[which], px = (v) => v / ratio() + "px";
       Object.assign(layer.style, { visibility: "visible", left: px(x), top: px(area.y), width: px(area.w), height: px(area.h),
         clipPath: `inset(0 ${px(Math.max(0, x + area.w - to))} 0 ${px(Math.max(0, from - x))})` });
@@ -641,6 +645,7 @@ function draw() {
     ctx.arc(cut, height / 2, 9 * ratio(), 0, 7);
     ctx.fill();
   }
+  if (shown.hdr) shown.hdr.draw(width, height, inHdr);
   if (cornering && !compare) drawCorners(area);
   if (cropping && !compare) drawCrop(area);
   $("tag-before").hidden = !(compare && (holding || mode !== "after"));
@@ -888,7 +893,7 @@ async function setUpScreen() {
   if (!filmed) return;
   // Starting points for what almost every recording of a screen suffers from.
   const now = formValues();
-  writeSettings({ banding: now.banding || 0.6, echo: now.echo || 0.3 });
+  writeSettings({ banding: now.banding || 0.6, screen_color: now.screen_color || 1, echo: now.echo || 0.3 });
   saveSettings();
 }
 $("screen-toggle").onclick = () => {
@@ -1207,10 +1212,12 @@ const startPreview = attempt(async (seconds) => {
   notify("");
   stopPlacing();
   unwatch();
-  const request = {}, hdr = hdrCodec(seconds);
+  const request = {};
   preview = request;
   busy("Starting");
   try {
+    const hdr = await hdrCodec(seconds);
+    if (preview !== request) return;
     let state = await api("preview", { id: media.id, settings: readSettings(), time: position(), seconds, hdr });
     while (state.state === "running") {
       if (preview !== request) return;
@@ -1224,17 +1231,19 @@ const startPreview = attempt(async (seconds) => {
     if (state.state !== "done") return;
     const base = `/api/preview/${state.id}/`;
     let next;
-    if (hdr) {
-      const [before, after] = await Promise.all(["before", "after"].map((name) => seconds ? loadClip(base + name) : loadImage(base + name)));
-      next = { layers: { before, after }, after: true, moving: seconds > 0 };
-    } else if (seconds) next = { stacked: await loadClip(base + "clip"), after: true };
-    else {
+    if (seconds) {
+      const stacked = await loadClip(base + "clip"), view = hdr && new HdrView(stacked, state.hybrid);
+      next = { stacked, after: true, ...view && { hdr: view, layers: { view: view.canvas } } };
+    } else if (hdr) {
+      const [before, after] = await Promise.all([loadImage(base + "before"), loadImage(base + "after")]);
+      next = { layers: { before, after }, after: true };
+    } else {
       const [before, after] = await Promise.all([loadImage(base + "before"), loadImage(base + "after")]);
       next = { before, after };
     }
     if (preview !== request) return;
     stopVideo();
-    if (next.layers) $("layers").replaceChildren(next.layers.before, next.layers.after);
+    if (next.layers) $("layers").replaceChildren(...Object.values(next.layers));
     shown = { ...next, width: state.width, height: state.height };
     if (seconds) playVideo();
     draw();
@@ -1267,13 +1276,11 @@ async function loadClip(url) {
   });
   return video;
 }
-const clips = () => shown?.stacked ? [shown.stacked] : shown?.moving ? Object.values(shown.layers) : [];
 function playVideo() {
-  $("play").hidden = false;
-  for (const clip of clips()) clip.play();
-  $("play").textContent = "Pause";
-  if (shown.layers) return keepTogether(shown);
   const video = shown.stacked;
+  $("play").hidden = false;
+  video.play();
+  $("play").textContent = "Pause";
   const tick = () => {
     if (shown?.stacked !== video) return;
     draw();
@@ -1281,39 +1288,34 @@ function playVideo() {
   };
   tick();
 }
-/** Two clips that play side by side drift apart a little, so one follows the other. */
-function keepTogether(current) {
-  if (shown !== current) return;
-  const { before, after } = current.layers, gap = Math.abs(before.currentTime - after.currentTime);
-  if (gap > 0.6 / media.fps && gap < before.duration / 2 && !after.seeking) after.currentTime = before.currentTime;
-  setTimeout(() => keepTogether(current), before.paused ? 100 : 400);
-}
 function stopVideo() {
-  const playing = clips();
-  if (!playing.length && !shown?.layers) return;
-  for (const clip of playing) {
-    clip.pause();
-    URL.revokeObjectURL(clip.src);
+  if (!shown?.stacked && !shown?.layers) return;
+  if (shown.stacked) {
+    shown.stacked.pause();
+    URL.revokeObjectURL(shown.stacked.src);
   }
+  shown.hdr?.close();
   $("layers").replaceChildren();
   shown = null;
   $("play").hidden = true;
 }
 function togglePlay() {
-  const playing = clips();
-  if (!playing.length) return;
-  const stop = !playing[0].paused;
-  for (const clip of playing) stop ? clip.pause() : clip.play();
+  const video = shown?.stacked;
+  if (!video) return;
+  const stop = !video.paused;
+  stop ? video.pause() : video.play();
   $("play").textContent = stop ? "Play" : "Pause";
 }
 
 const hdrScreen = matchMedia("(dynamic-range: high)");
 hdrScreen.onchange = () => { if (app) refreshSettings(); };
 /** What to ask for so that a preview can be shown in HDR. Empty if it cannot, or need not. */
-function hdrCodec(clip) {
+async function hdrCodec(clip) {
   if (!hdrScreen.matches || !(media.hdr || form.elements.hdr.value !== "off")) return "";
-  const types = { av1: "av01.0.13M.10.0.110.09.16.09.0", h265: "hvc1.2.4.L153.B0" }, video = document.createElement("video");
-  return Object.keys(types).find((id) => video.canPlayType(`video/mp4; codecs="${types[id]}"`) === "probably") ?? (clip ? "" : "av1");
+  if (!clip) return "av1";    // a still has none, any will do
+  const types = { av1: "av01.0.13M.10", h265: "hvc1.2.4.L153.B0" }, video = document.createElement("video");
+  const codec = Object.keys(types).find((id) => video.canPlayType(`video/mp4; codecs="${types[id]}"`) === "probably");
+  return codec && await prepareHdr() ? codec : "";
 }
 $("play").onclick = togglePlay;
 
@@ -1657,7 +1659,7 @@ form.onsubmit = attempt(async (e) => {
     for (const [path, screen] of Object.entries(batch.screens)) corners[path] = cornerText(screen);
     [job] = await api("jobs/batch", {
       paths: batch.videos.map((v) => v.path), folder: folder === defaultFolder ? "" : folder,
-      settings: { ...common, ...(hasScreens() ? {} : { banding: 0, shape: "auto", follow: true }) },
+      settings: { ...common, ...(hasScreens() ? {} : { banding: 0, screen_color: 0, shape: "auto", follow: true }) },
       corners, filmed: hasScreens(), suggest: $("batch-suggest").checked, edits: changes, join: $("batch-join").checked,
     });
     batch = null;

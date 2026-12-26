@@ -84,14 +84,14 @@ def _ghosting(info: ffmpeg.VideoInfo, cleanup: ffmpeg.Cleanup, start: float, len
     """Whether a good part of the frames has something of their neighbours in them."""
     found = []
     for position in (0.15, 0.45, 0.75):
-        decoder = ffmpeg.Decoder(info, cleanup, start=start + length * position, duration=20 / float(info.fps))
+        decoder = ffmpeg.Decoder(info, cleanup, start=start + length * position, duration=34 / float(info.fps))
         try:
-            frames = [f for f, _ in zip(decoder, range(16))]
+            frames = [f for f, _ in zip(decoder, range(30))]
         finally:
             decoder.close()
         if marks:
             frames = [screen.flatten(f, marks.corners, (view.width, view.height)) for f in frames]
-        found.append(ghosting.portion(frames))
+        found.append(ghosting.portion(frames, float(info.fps)))
     return sum(found) / len(found) > 0.2
 
 
@@ -167,7 +167,9 @@ def analyze(info: ffmpeg.VideoInfo, corners: str = "", shape: str = "auto", star
             "denoise": round(float(np.clip((level - 0.8) / 7, 0, 0.8)), 2) if level > 1.2 else 0.0,
             "deblock": round(float(np.clip((block - 1.0) * 1.2, 0.2, 0.8)), 2) if block > 1.12 else 0.0,
             "ai_denoise": round(float(np.clip(0.3 + level / 10, 0.3, 1.0)), 2),
-            "auto_color": 0.8 if fading else 0.0,
+            # Filming a screen changes all scenes alike, and that is measured much better.
+            "auto_color": 0.8 if fading and not marks else 0.0,
+            **({"screen_color": 1.0} if marks and not info.hdr else {}),
             "hum": sound["hum"],
             "hiss": 0.5 if sound["hiss"] > -65 else 0.0,
             "size": "1080p" if short <= 576 else "2160p" if short <= 1200 else "1x",

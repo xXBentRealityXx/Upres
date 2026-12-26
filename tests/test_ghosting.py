@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from upres import analyze, ffmpeg, ghosting, pipeline
+from upres import analyze, ffmpeg, ghosting, pipeline, rhythm
 from upres.pipeline import Settings, process
 
 
@@ -47,8 +47,8 @@ def converted(frames, linear=False, roll=0.0):
     return out
 
 
-def clean(frames):
-    remover = ghosting.Ghosting(True)
+def clean(frames, fps=0):
+    remover = ghosting.Ghosting(True, fps)
     try:
         return [out for f in frames for out in remover.push(f)] + remover.flush(), list(remover.shares)
     finally:
@@ -137,3 +137,71 @@ def test_exports_previews_and_suggestions(film, decode, tmp_path):
     mixed = decode(process(ghosted, tmp_path / "parts.mkv", Settings.parse(settings | {"parts": parts})))
     changed = [np.abs(mixed[i].astype(int) - decode(ghosted)[i]).max() for i in (5, 20)]
     assert changed[0] > 20 and changed[1] <= 3
+
+
+# --- the rhythm of a film on a screen ---
+
+def filmed(films, truth=rhythm.Rhythm(True, 0.7992, 0.37, 0.9, 0.5), blur=0):
+    """What a camera sees, and the frames it should have seen."""
+    height, out, best = len(films[0]), [], []
+    heights = (np.arange(height) + 0.5) / height - 0.5
+    for number in range(int((len(films) - 4) / truth.rate)):
+        begin = truth.phase + number * truth.rate
+        base = 2 * int(np.floor((begin - truth.rate) / 2))
+        shares = rhythm.Rhythm(truth.pulldown, truth.rate, begin - base, truth.exposure, truth.roll).shares(np.array([0]), heights)[:, 0]
+        # ``shares`` counts from an even film frame at or before the first one that it needs.
+        base += 2 * int(np.floor((begin - base - truth.rate * abs(truth.roll) / 2) / 2))
+        seen = [(shares[:, k], films[max(0, base + k)]) for k in range(shares.shape[1]) if shares[:, k].any()]
+        out.append((sum(w[:, None, None] * f ** 2.2 for w, f in seen) ** (1 / 2.2)).astype(np.float32))
+        best.append(max(seen, key=lambda s: s[0].mean())[1])
+    return out, best
+
+
+def quick_shots(count=80):
+    """Fast motion that blurs, and a cut after every 10 frames."""
+    out = []
+    for seed in range(count // 10):
+        frames = scene(40, 12, seed, (160, 284))
+        out += [np.mean(frames[4 * i:4 * i + 3], axis=0) for i in range(10)]
+    return out
+
+
+def test_the_rhythm_is_found():
+    truth = rhythm.Rhythm(True, 0.7992, 0.37, 0.9, 0.5)
+    seen = noisy(filmed(quick_shots(), truth)[0])
+    finder = rhythm.Finder(29.97)
+    for number, frame in enumerate(seen[:40]):
+        finder.push(number, finder.small(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255))
+    found = finder.look()
+    assert found.pulldown and found.linear and abs(found.exposure - 0.9) < 0.08 and abs(found.roll - 0.5) < 0.08
+    middle = [(r.phase + 25 * r.rate + r.rate * r.exposure / 2) % 2 for r in (found, truth)]
+    assert abs((middle[0] - middle[1] + 1) % 2 - 1) < 0.06
+
+
+def test_a_film_with_quick_shots():
+    seen, truth = filmed(quick_shots())
+    frames = noisy(seen)
+    # Where the end of one scene is mixed with the start of the next, too.
+    alone, with_rhythm = clean(frames)[0], clean(frames, 29.97)[0]
+    assert len(with_rhythm) == len(frames)
+    assert error(with_rhythm, truth) < 0.45 * error(alone, truth) and error(with_rhythm, truth) < 0.3 * error(frames, truth)
+
+
+def test_dropped_frames_shift_the_rhythm():
+    seen, truth = filmed(quick_shots())
+    keep = [i for i in range(len(seen)) if i not in (45, 46)]
+    frames, truth = noisy([seen[i] for i in keep]), [truth[i] for i in keep]
+    made = clean(frames, 30)[0]
+    assert error(made[60:], truth[60:]) < 0.35 * error(frames[60:], truth[60:])
+    assert error(made[36:56], truth[36:56]) < error(frames[36:56], truth[36:56])
+
+
+@pytest.mark.parametrize("fps", [24, 25, 29.97, 50, 60])
+def test_ordinary_video_has_no_rhythm(fps):
+    finder = rhythm.Finder(fps)
+    assert finder.active == (fps not in (24, 25))
+    for speed in (0.5, 3, 12) if finder.active else ():
+        finder = rhythm.Finder(fps)
+        for number, frame in enumerate(noisy(scene(45, speed, 3, (160, 284)))):
+            finder.push(number, finder.small(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255))
+            assert number % 5 or finder.look() is None

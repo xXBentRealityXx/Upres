@@ -80,6 +80,7 @@ def build_parser(only_given: bool = False) -> argparse.ArgumentParser:
     run.add_argument("--shape", default="auto", help="proportions of that screen: auto, 4:3, 16:9, 1.85:1, 2:1, 2.39:1")
     run.add_argument("--no-follow", dest="follow", action="store_false", help="the camera stood still, do not track it")
     run.add_argument("--banding", type=_strength, default=0.0, help="even out flicker and rolling bands")
+    run.add_argument("--screen-color", type=_strength, default=0.0, help="give a filmed screen its blacks and colors back")
     run.add_argument("--sharpen", type=_strength, default=0.0)
     run.add_argument("--grain", type=_strength, default=0.0)
     run.add_argument("--codec", default="h265", choices=["h265", "h264", "av1", "prores", "ffv1"])
@@ -229,7 +230,7 @@ def _run(args, argv: list[str] | None) -> int:
         print(f"Leaving out {skipped} videos that Upres made")
     names = ("model size ai_denoise original deinterlace ai_deinterlace deblock ghosting dust scratches denoise flicker sharpen grain codec quality "
              "auto_color blacks reds brightness contrast saturation warmth "
-             "faces stabilize fps slow hiss hum level echo corners shape follow banding "
+             "faces stabilize fps slow hiss hum level echo corners shape follow banding screen_color "
              "depth hdr device tile start end turn crop").split()
     options = {name: getattr(args, name) for name in names} | {"hardware": not args.software}
     if preset:

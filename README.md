@@ -163,6 +163,11 @@ conversions between frame rates, and from filming a screen. Upres estimates how 
 neighbouring frames is mixed in and subtracts it, so it shows only what was really there. Video
 without ghosting stays as it is. **Suggest settings** switches it on when it finds some.
 
+A film that was filmed off a screen, or converted to 30, 50 or 60 frames per second by blending,
+is mixed in a fixed rhythm. Upres finds that rhythm from about a second of video and follows it
+through cuts and fast action, where the picture itself tells too little. It loses hold for a moment
+when frames were dropped, and when a handheld camera shakes a lot.
+
 It makes noise slightly stronger, so combine it with **Noise reduction** on grainy video. It
 cannot undo ordinary motion blur, or a shadow that always stands beside things, as in weak
 antenna reception.
@@ -200,6 +205,11 @@ screen, and you drag any corner that is off. A magnifier helps with precision.
   place the corners on the picture instead of the screen.
 - **Follow the screen** keeps it still when the camera moves, and holds on through dark scenes.
   It replaces **Stabilize**, which would follow the camera moves in the film instead.
+- **Restore blacks and colors** takes away what the room and the projector add. Blacks look grey on
+  a recording because a projector never shows real black, and the light of the room comes on top.
+  Cameras also misjudge the color of the screen. Upres measures both at 60 moments from all over
+  the video, so that every scene gets the same correction. That works best if the video has some
+  different scenes. You can still use **Color** for what is left.
 - **Reduce flicker and bands** evens out light that changes quickly. Bands that stand still or
   crawl slowly stay, because they cannot be told apart from the picture.
 - **Reduce room echo**, under **Sound**, makes voices sound closer. Leave it off for sound
@@ -254,7 +264,7 @@ cd $env:LOCALAPPDATA\Programs\Upres
 .\upres-cli run "D:\Home videos" --preset "Phone video"     every video in a folder
 .\upres-cli run noisy.mp4 --model none --size 1x --denoise 0.6      clean only, no AI
 .\upres-cli run tape.avi --blacks 0.8 --reds 0.6 --size 1080p         fix faded color
-.\upres-cli run film.mp4 --corners auto --banding 0.6 --echo 0.3 --auto     filmed off a screen
+.\upres-cli run film.mp4 --corners auto --screen-color 1 --banding 0.6 --ghosting --echo 0.3 --auto     filmed off a screen
 .\upres-cli run reel.mov --dust 0.6 --scratches 0.5 --size 1080p      old film
 .\upres-cli run camera.mp4 --ghosting --size 1080p         trails and double images
 .\upres-cli run film.mkv --keep 0:10-1:25 --keep 3:00-4:10 --crop auto
@@ -281,6 +291,8 @@ minutes, which are joined at the end without encoding them again.
 - `video_model.py`: runs the multi-frame model over videos of any length
 - `motion.py`, `stabilize.py`, `faces.py`, `audio.py`: the features of those names
 - `screen.py`: finds, flattens and follows a filmed screen, and evens out flicker
+- `screenlight.py`: gives a filmed screen its blacks and colors back
+- `rhythm.py`: finds out how a film was mixed when it was filmed or converted
 - `engine.py`: device selection, tiling, recovery when video memory runs out
 - `faster.py`: tests whether TensorRT beats CUDA on this graphics card
 - `batch.py`, `presets.py`: videos opened together, and saved settings

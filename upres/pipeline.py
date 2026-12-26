@@ -26,7 +26,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, motion, screen, stabilize, unfinished
+from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, motion, screen, screenlight, stabilize, unfinished
 from .analyze import detect_interlacing
 from .color import ColorGrade, is_cut, layout
 from .temporal import FlickerReducer, Grain, TemporalDenoiser, blend, resize, sharpen
@@ -86,6 +86,7 @@ class Settings:
     shape: str = "auto"          # proportions of that screen: auto, 16:9, 2.39:1, ...
     follow: bool = True          # keep the filmed screen still when the camera moves
     banding: float = 0.0         # evens out flicker and rolling bands
+    screen_color: float = 0.0    # takes away the light around a filmed screen, and its tint
     codec: str = "h265"
     quality: str = "high"
     depth: str = "auto"          # auto, 8, 10
@@ -122,7 +123,7 @@ class Settings:
                 raise SettingsError(f"{key} must be one of: {', '.join(map(str, sorted(allowed)))}")
         for key in ("ai_denoise", "original", "deblock", "dust", "scratches", "denoise", "flicker", "sharpen", "grain",
                     "auto_color", "blacks", "reds", "faces", "stabilize", "hiss", "level",
-                    "echo", "banding"):
+                    "echo", "banding", "screen_color"):
             if not 0 <= getattr(result, key) <= 1:
                 raise SettingsError(f"{key} must be between 0 and 1")
         for key in ("brightness", "contrast", "saturation", "warmth"):
@@ -245,7 +246,9 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
         raise SettingsError("Color correction only works on standard video. This video is HDR.")
     if settings.banding > 0 and info.hdr:
         raise SettingsError("Removing flicker and bands only works on standard video. This video is HDR.")
-    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 else 8
+    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 else 8
+    if settings.screen_color > 0 and info.hdr:
+        raise SettingsError("Restoring the colors of a filmed screen only works on standard video. This video is HDR.")
     if settings.faces > 0 and info.hdr:
         raise SettingsError("Face restoration only works on standard video. This video is HDR.")
     fps = cleanup.fps(info.fps)
@@ -348,6 +351,17 @@ def _watch_screen(info: ffmpeg.VideoInfo, plan: Plan, settings: Settings, start:
     finally:
         if decoder:
             decoder.close()
+
+
+def _measure_light(info: ffmpeg.VideoInfo, settings: Settings, message: Callable[[str], None],
+                   halted: Callable[[], bool]) -> screenlight.Light | None:
+    """What is wrong with the colors of a filmed screen, judged by the whole video and not only by the selection."""
+    def report(done: float):
+        if halted():
+            raise Cancelled
+        message(f"Measuring the light, {int(100 * done)}%")
+
+    return screen.light(info, settings.corners, settings.follow, report)
 
 
 # --- Whole videos ---------------------------------------------------------------
@@ -611,7 +625,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
     finished_before = status.done
     step = plan.fps / (plan.output_fps * settings.slow)
     # Steps that remember earlier frames need some of them again to pick up where they were.
-    lead = 12 + (15 if settings.model != "none" and models.find(settings.model).temporal else 0)
+    lead = 12 + (ghosting.CONTEXT if settings.ghosting else 0) + (15 if settings.model != "none" and models.find(settings.model).temporal else 0)
 
     def entry(done: int) -> int:
         """The source frame to start from when that many frames of the result are finished."""
@@ -629,6 +643,12 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
     if settings.corners or settings.banding > 0:
         surface = keep("screen", lambda: _watch_screen(
             info, plan, settings, settings.start, duration, message, halted), screen.Correction.load, screen.Correction.save)
+    light = None
+    if settings.screen_color > 0:
+        light = keep("light", lambda: _measure_light(info, settings, message, halted),
+                     lambda data: screenlight.Light.load(data["light"]) if data["light"].size else None,
+                     lambda made: {"light": made.save() if made else np.zeros(0)})
+    relight = screenlight.Restorer(light, settings.screen_color)
     width, height = plan.canvas
     limit = (4096, 2048) if compare == "h264" else (3840, 2160)
     if compare and (width > limit[0] or height > limit[1]):  # hardware H.264 decoders stop at 4096 px
@@ -673,7 +693,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
 
         encoder = begin()
         denoiser = TemporalDenoiser(settings.denoise)
-        unmixer = ghosting.Ghosting(settings.ghosting)
+        unmixer = ghosting.Ghosting(settings.ghosting, float(plan.fps))
         repairer = film.FilmRepair(settings.dust, settings.scratches)
         finisher = _Finisher(settings, plan.width, plan.height, networks.faces)
         grain = Grain(settings.grain, plan.width, plan.height)
@@ -722,7 +742,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 # Animation repeats frames a lot. Repeats skip both this step and the network.
                 repeated = previous is not None and np.array_equal(frame, previous)
                 if not repeated:
-                    previous, output = frame, grade(frame)
+                    previous, output = frame, grade(relight(frame))
                 runner.put(graded, (output, repeated))
             runner.put(graded, _END)
 
@@ -903,7 +923,7 @@ def preview_frame(info: ffmpeg.VideoInfo, time_: float, settings: Settings,
     fps = float(plan.fps)
     denoiser = TemporalDenoiser(settings.denoise)
     stream = networks.upscaler.stream() if networks.upscaler else None
-    unmixer = ghosting.Ghosting(settings.ghosting)
+    unmixer = ghosting.Ghosting(settings.ghosting, float(plan.fps))
     repairer = film.FilmRepair(settings.dust, settings.scratches)
     context = denoiser.radius + (ghosting.CONTEXT if unmixer.active else 0) + (film.REACH if repairer.active else 0) + (stream.context if stream else 0) \
         + (2 if plan.cleanup.ai else 1 if plan.cleanup.deinterlace in ("on", "double") else 0)
@@ -947,6 +967,9 @@ def preview_frame(info: ffmpeg.VideoInfo, time_: float, settings: Settings,
     # Frames either side are needed only as far as the network looks.
     around = cleaned[max(0, index - stream.context):index + stream.context + 1] if stream else [cleaned[index]]
     position = min(index, stream.context) if stream else 0
+    if settings.screen_color > 0:
+        relight = screenlight.Restorer(_measure_light(info, settings, progress or (lambda _m: None), lambda: False), settings.screen_color)
+        around = [relight(f) for f in around]
     grade = _color_grade(settings)
     if len(around) > 1:
         measured = grade(around[position])   # settle on this frame's correction first

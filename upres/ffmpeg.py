@@ -421,16 +421,24 @@ def _known(value: str) -> str:
     return "" if value in ("unknown", "reserved") else value
 
 
-def _colors(info: VideoInfo) -> tuple[str, list[str]]:
-    """The YUV matrix to encode with, and the arguments that say so in the file."""
+def _labels(matrix: str, primaries: str, transfer: str) -> tuple[str, list[str]]:
+    """A filter and the arguments that say in a file what its colors mean.
+
+    Newer FFmpeg goes by what the frames say and ignores the arguments, older FFmpeg does the opposite.
+    """
+    space = "bt2020nc" if matrix == "bt2020" else "bt709"
+    return (f"setparams=colorspace={space}:color_primaries={primaries}:color_trc={transfer}:range=tv",
+            ["-colorspace", space, "-color_primaries", primaries, "-color_trc", transfer, "-color_range", "tv"])
+
+
+_HDR10 = "bt2020", "bt2020", "smpte2084"
+
+
+def _colors(info: VideoInfo) -> tuple[str, str, str]:
+    """The YUV matrix to encode with, the primaries and the transfer function."""
     if info.hdr:
-        matrix, primaries, transfer = "bt2020", info.color_primaries, info.color_transfer
-    else:
-        matrix = "bt709"
-        primaries = _known(info.color_primaries) or "bt709"
-        transfer = _known(info.color_transfer) or "bt709"
-    return matrix, ["-colorspace", "bt2020nc" if matrix == "bt2020" else "bt709", "-color_primaries", primaries,
-                    "-color_trc", transfer, "-color_range", "tv"]
+        return "bt2020", _known(info.color_primaries) or "bt2020", info.color_transfer
+    return "bt709", _known(info.color_primaries) or "bt709", _known(info.color_transfer) or "bt709"
 
 
 def _container(path: Path, codec: str) -> list[str]:
@@ -451,19 +459,19 @@ class Encoder:
                  input_bits: int, output_bits: int, codec: str, quality: str, encoder: str, hdr_peak: int = 0):
         """``encoder`` comes from ``choose_encoder``. ``hdr_peak`` in nits turns ordinary video into HDR."""
         encoder_args, pixel_format = _encoder_args(encoder, CODECS[codec], quality, output_bits)
-        matrix, tags = _colors(info)
+        colors = _HDR10 if hdr_peak else _colors(info)
+        label, tags = _labels(*colors)
         source = ["-f", "rawvideo", "-pix_fmt", "rgb24" if input_bits == 8 else "rgb48le", "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0"]
         convert = ""
         if hdr_peak:
-            matrix, tags = "bt2020", ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "tv"]
             source = ["-f", "matroska", "-r", str(fps), "-i", "pipe:0"]
             # Named without its folder, whose name may hold characters that mean something in a filter.
             table = target.with_name(f"hdr-{hdr_peak}.cube")
             if not table.exists():
                 table.write_text(hdr.table(hdr_peak))
             convert = f"format=gbrp16le,lut3d=file={table.name}:interp=tetrahedral,"
-        filters = convert + (f"scale=out_color_matrix={matrix}:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_inp,"
-                   f"format={pixel_format},setsar=1")
+        filters = convert + (f"scale=out_color_matrix={colors[0]}:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_inp,"
+                             f"format={pixel_format},setsar=1,{label}")
         self.target = target
         self._ffmpeg = _Process(["-y", *source, "-vf", filters, "-c:v", encoder, *encoder_args, *tags,
                                  *_container(target, codec), os.path.abspath(target)],
@@ -500,31 +508,33 @@ class Encoder:
             self.target.unlink(missing_ok=True)
 
 
-def split_comparison(stacked: Path, targets: tuple[Path, Path], info: VideoInfo, codec: str, peak: int = 0,
-                     stop: Callable[[], bool] = lambda: False) -> bool:
-    """Turn a clip with one picture above the other into two HDR clips that a browser can play. False if it was stopped."""
+def hdr_comparison(stacked: Path, target: Path, info: VideoInfo, codec: str, peak: int = 0,
+                   stop: Callable[[], bool] = lambda: False) -> bool:
+    """Turn a clip with one picture above the other into HDR, for the window. False if it was stopped.
+
+    Browsers show HDR video differently from each other. So the numbers that stand for HDR are
+    written as if they were ordinary colors, and ``static/hdr.js`` gives them their meaning.
+    """
     encoder = choose_encoder(CODECS[codec], True)
     options, pixel_format = _encoder_args(encoder, CODECS[codec], "high", 10)
     if encoder == "libsvtav1":
         options[options.index("-preset") + 1] = "10"      # the clip is only looked at once
     elif encoder == "libx265":
         options[options.index("-preset") + 1] = "veryfast"
-    if info.hdr:
-        tags = _colors(info)[1]
+    label, tags = _labels("bt709", "bt709", "iec61966-2-1")
+    finish = f"scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_inp,format={pixel_format},setsar=1,{label}"
+    plain = f"scale=in_color_matrix={_colors(info)[0]}:in_range=tv:out_range=pc:flags=lanczos+accurate_rnd+full_chroma_int,format=gbrp16le"
+    tables = [] if info.hdr else [target.with_name(f"{target.stem}-{name}.cube") for name in ("above", "below")]
+    for table, brightest in zip(tables, (hdr.PAPER, peak or hdr.PAPER)):
+        table.write_text(hdr.table(brightest))
+    if tables:
+        halves = ";".join(f"[{i}]crop=iw:ih/2:0:{i}*ih/2,lut3d=file={table.name}:interp=tetrahedral[{i}h]" for i, table in enumerate(tables))
+        filters = f"[0:v]{plain},split[0][1];{halves};[0h][1h]vstack,{finish}[out]"
     else:
-        tags = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "tv"]
-    chains, outputs = ["[0:v]split[a][b]"], []
-    for name, top, brightest, target in (("a", "0", hdr.PAPER, targets[0]), ("b", "ih/2", peak, targets[1])):
-        convert = ""
-        if not info.hdr:
-            table = target.with_suffix(".cube")
-            table.write_text(hdr.table(brightest or hdr.PAPER))
-            convert = (f"scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=gbrp16le,lut3d=file={table.name}:interp=tetrahedral,"
-                       "scale=out_color_matrix=bt2020:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_inp,")
-        chains.append(f"[{name}]crop=iw:ih/2:0:{top},{convert}format={pixel_format},setsar=1[{name}2]")
-        outputs += ["-map", f"[{name}2]", "-c:v", encoder, *options, *tags, *_container(target, codec), "-movflags", "+faststart", os.path.abspath(target)]
-    process = _Process(["-y", "-i", os.path.abspath(stacked), "-filter_complex", ";".join(chains), *outputs],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, cwd=stacked.parent)
+        filters = f"[0:v]{plain},{finish}[out]"
+    process = _Process(["-y", "-i", os.path.abspath(stacked), "-filter_complex", filters, "-map", "[out]", "-c:v", encoder, *options, *tags,
+                        *_container(target, codec), "-movflags", "+faststart", os.path.abspath(target)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, cwd=target.parent)
     try:
         while process.process.poll() is None:
             if stop():
@@ -536,8 +546,8 @@ def split_comparison(stacked: Path, targets: tuple[Path, Path], info: VideoInfo,
         return True
     finally:
         process.kill()
-        for target in targets:
-            target.with_suffix(".cube").unlink(missing_ok=True)
+        for table in tables:
+            table.unlink(missing_ok=True)
 
 
 def assemble(target: Path, folder: Path, pieces: list[tuple[Path, int]], info: VideoInfo, *, fps: Fraction, codec: str,

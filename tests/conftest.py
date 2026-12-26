@@ -9,10 +9,22 @@ from upres import ffmpeg, models
 @pytest.fixture(scope="session")
 def make(tmp_path_factory):
     """Create a test video from FFmpeg arguments."""
-    folder = tmp_path_factory.mktemp("clips")
+    folders = {}
 
     def build(name, *args):
-        path = folder / name
+        # Tests may give different clips the same name.
+        if (name, args) not in folders:
+            folders[name, args] = tmp_path_factory.mktemp("clips")
+        path = folders[name, args] / name
+        # Newer FFmpeg takes these from the frames only.
+        labels = {o: args[args.index(o) + 1] for o in ("-colorspace", "-color_primaries", "-color_trc") if o in args}
+        if labels:
+            label = "setparams=" + ":".join(f"{o[1:]}={v}" for o, v in labels.items())
+            args = list(args)
+            if "-vf" in args:
+                args[args.index("-vf") + 1] += "," + label
+            else:
+                args += ["-vf", label]
         if not path.exists():
             subprocess.run([ffmpeg.tool("ffmpeg"), "-v", "error", "-y", *args, str(path)], check=True)
         return str(path)

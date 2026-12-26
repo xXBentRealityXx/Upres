@@ -17,7 +17,7 @@ READY_MADE = {
     "Video tape": {"model": "general", "size": "1080p", "ai_deinterlace": True, "ai_denoise": 0.7, "dust": 0.3, "denoise": 0.4, "auto_color": 0.6, "hiss": 0.5, "hum": True},
     "Phone video": {"model": "general", "size": "2160p", "original": 0.2, "stabilize": 0.4, "hiss": 0.3, "level": 0.3},
     "Cartoon or anime": {"model": "animation", "size": "2160p", "deblock": 0.3},
-    "Filmed off a screen": {"model": "general", "size": "1080p", "ghosting": True, "banding": 0.6, "echo": 0.3, "hiss": 0.3, "screen": True},
+    "Filmed off a screen": {"model": "general", "size": "1080p", "ghosting": True, "banding": 0.6, "screen_color": 1.0, "echo": 0.3, "hiss": 0.3, "screen": True},
 }
 
 

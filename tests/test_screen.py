@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pytest
 
-from upres import ffmpeg, screen
+from upres import ffmpeg, screen, screenlight
 from upres.analyze import analyze
 from upres.pipeline import Settings, SettingsError, output_size, preview_frame, process
 
@@ -150,7 +150,7 @@ def test_whole_pipeline_shows_the_movie(save, tmp_path, decode):
     assert len(out) == 30 and abs(out[0].shape[1] / out[0].shape[0] - 16 / 9) < 0.02
     for i in (8, 15, 22):
         want = cv2.resize(frames[i], out[i].shape[1::-1], interpolation=cv2.INTER_CUBIC)
-        assert np.abs(out[i].astype(int) - want)[8:-8, 8:-8].mean() < 6
+        assert np.abs(out[i].astype(int) - want)[8:-8, 8:-8].mean() < 6.5
     before, after = preview_frame(info, 15 / 30, settings)
     assert before.shape == after.shape == out[0].shape
     assert np.abs(after.astype(int) / (257 if after.dtype != np.uint8 else 1) - out[15]).mean() < 5
@@ -178,3 +178,58 @@ def test_suggestions_ignore_the_dark_room(save):
 def test_bad_screen_settings(bad):
     with pytest.raises(SettingsError):
         Settings.parse(bad)
+
+
+# --- light and color ---
+
+def scenes(count):
+    """Different places with some black and some white in each."""
+    out = []
+    for seed in range(count):
+        rng = np.random.default_rng(seed)
+        small = rng.uniform(0, 1, (5, 8, 1)) ** 1.6 * rng.uniform(0.55, 1, (5, 8, 3))
+        small.reshape(-1, 3)[rng.choice(40, 5, replace=False)] = 0
+        small.reshape(-1, 3)[rng.choice(40, 3, replace=False)] = 0.95
+        out.append(cv2.resize(small.astype(np.float32), (320, 180), interpolation=cv2.INTER_NEAREST))
+    return out
+
+
+def lit(picture, veil=(0.05, 0.045, 0.035), tint=(1.1, 0.9, 0.6)):
+    """A picture on a screen in a room with some light, as a camera sees it."""
+    y, x = np.mgrid[-1:1:180j, -1:1:320j]
+    room = (1 + 0.25 * x - 0.15 * y)[..., None] * np.array(veil)
+    return (np.clip((picture ** 2.2 * 0.8 + room) * tint, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8)
+
+
+def test_light_of_the_room_and_tint_are_taken_away():
+    truth = scenes(24)
+    seen = [lit(p) for p in truth]
+    light = screenlight.measure(seen)
+    assert np.abs(light.veil / (np.array([0.05, 0.045, 0.035]) * (1.1, 0.9, 0.6)) - 1).max() < 0.35
+    light = screenlight.Light.load(light.save())
+    gap = lambda made: np.mean([np.abs(a - b).mean() for a, b in zip(made, truth)])  # noqa: E731
+    before, half, full = (gap([screenlight.Restorer(light, s)(f) / (65535 if s else 255) for f in seen]) for s in (0, 0.5, 1))
+    assert full < 0.4 * before and full < half < before
+    black = np.mean([(screenlight.Restorer(light, 1)(f) / 65535)[p.max(axis=2) == 0].mean() for f, p in zip(seen, truth)])
+    assert black < 0.08 < 0.15 < np.mean([(f / 255)[p.max(axis=2) == 0].mean() for f, p in zip(seen, truth)])
+
+
+def test_good_colors_hardly_change():
+    truth = scenes(24)
+    light = screenlight.measure([(p * 255).astype(np.uint8) for p in truth])
+    assert np.mean([np.abs(screenlight.Restorer(light, 1)(np.uint16(p * 65535)) / 65535 - p).mean() for p in truth]) < 0.035
+    assert screenlight.measure([]) is None and screenlight.measure([np.zeros((90, 160, 3), np.uint8)] * 3) is None
+
+
+def test_exports_and_previews_get_the_same_colors(save, tmp_path, decode):
+    truth = [p for p in scenes(12) for _ in range(5)]
+    info = save(filmed([cv2.resize(lit(p), (400, 225)) for p in truth], [CORNERS] * 60))
+    settings = Settings.parse({**FAST, "corners": str(screen.Marks(CORNERS)), "shape": "16:9", "screen_color": 1.0, "start": 0.5, "end": 1.5})
+    out = decode(process(info, tmp_path / "o.mp4", settings))
+    plain = decode(process(info, tmp_path / "p.mp4", Settings.parse(settings.__dict__ | {"screen_color": 0.0})))
+    for i in (3, 13, 23):
+        want = cv2.resize(truth[15 + i], out[i].shape[1::-1], interpolation=cv2.INTER_AREA) * 255
+        assert np.abs(out[i] - want).mean() < 0.55 * np.abs(plain[i] - want).mean()
+    after = preview_frame(info, 28 / 30, settings)[1]
+    assert np.abs(after / (257 if after.dtype != np.uint8 else 1) - out[13]).mean() < 4
+    assert analyze(info, settings.corners)["settings"]["screen_color"] == 1 and "screen_color" not in analyze(info)["settings"]

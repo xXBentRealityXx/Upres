@@ -63,7 +63,7 @@ def times(path):
     ({"model": "video", "size": "1x", "end": 1.2}, "25", "mkv"),
     ({"fps": "60", "slow": 2, "end": 0.6, "codec": "ffv1"}, "25", "mp4"),
     ({"stabilize": 0.6}, "25", "mp4"),
-    ({"banding": 0.8}, "25", "mp4"),
+    ({"banding": 0.8, "screen_color": 1.0}, "25", "mp4"),
     ({"start": 0.51, "end": 1.93}, "30", "mp4"),
     ({"deblock": 0.5}, "25", "ts"),
     ({"codec": "ffv1"}, "30000/1001", "mp4"),

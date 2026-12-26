@@ -1,6 +1,7 @@
 """Ordinary video turned into HDR."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -78,3 +79,20 @@ def test_pausing(moving, tmp_path, decode):  # noqa: F811
     a, b = decode(whole), decode(parts)
     assert len(a) == len(b) == 25 and max(np.abs(x.astype(int) - y).mean() for x, y in zip(a, b)) < 2.5
     assert ffmpeg.probe(str(parts)).hdr
+
+
+@pytest.mark.parametrize("codec", ["av1", "h265"])
+def test_clips_for_the_window(tmp_path, make, decode, codec):
+    """The numbers for HDR arrive as they are, in a clip that claims to be ordinary video."""
+    colors = [(0, 0, 0), (60, 60, 60), (255, 255, 255), (200, 60, 40)]
+    boxes = ",".join(f"drawbox={i * 80}:{y}:80:180:0x{r:02x}{g:02x}{b:02x}:fill" for i, (r, g, b) in enumerate(colors) for y in (0, 180))
+    stacked = make("stacked.mov", "-f", "lavfi", "-i", "color=s=320x360:r=25:d=0.2,format=gbrp", "-vf",
+                   f"{boxes},scale=out_color_matrix=bt709:out_range=tv,format=yuv444p10le", "-c:v", "ffv1")
+    info = ffmpeg.probe(stacked)
+    assert ffmpeg.hdr_comparison(Path(stacked), tmp_path / "clip.mp4", info, codec, 1000)
+    assert ffmpeg.probe(str(tmp_path / "clip.mp4")).color_transfer == "iec61966-2-1"
+    assert [p.name for p in tmp_path.iterdir()] == ["clip.mp4"]
+    frame = decode(tmp_path / "clip.mp4")[2] / 255
+    for i, color in enumerate(colors):
+        for y, brightest in ((90, 203), (270, 1000)):
+            assert np.abs(frame[y, 80 * i + 40] - hdr.convert(np.array(color) / 255, brightest)).max() < 0.02

@@ -19,11 +19,13 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+from . import rhythm
 from .color import is_cut, layout
 from .temporal import _peak, _to_integer
 
-REACH = 2           # frames to look ahead
-CONTEXT = 8         # frames before that are worth having seen
+REACH = 10          # frames to look ahead
+CONTEXT = 20        # frames before that are worth having seen
+_NEAR = 3           # frames on either side that a film frame is put together from
 WIDEST = 960        # larger pictures are measured at this width
 MOST = 0.68         # taking more than this away would leave mostly noise
 _LEAST = 0.06       # smaller shares are not worth it
@@ -84,7 +86,13 @@ class _Seen:
     def __init__(self, frame: np.ndarray):
         self.frame, self.light, self.layout = frame, _light(frame), layout(frame)
         self.soft = cv2.blur(self.light, (5, 5))
+        self.small: np.ndarray | None = None
         self._details: dict[bool, np.ndarray] = {}
+
+    def full(self, linear: bool) -> np.ndarray:
+        """The whole frame from 0 to 1, as light or as numbers that stand for it."""
+        out = cv2.multiply(self.frame, 1.0, scale=1.0 / _peak(self.frame), dtype=cv2.CV_32F)
+        return cv2.pow(out, _GAMMA) if linear else out
 
     def detail(self, linear: bool) -> np.ndarray:
         if linear not in self._details:
@@ -143,19 +151,11 @@ def _most_common(votes: np.ndarray) -> Share:
 
 def unmix(frame: np.ndarray, other: np.ndarray, share: Share, linear: bool = False) -> np.ndarray:
     """``frame`` without its share of ``other``."""
-    height, width = frame.shape[:2]
+    height = frame.shape[0]
     rows = np.clip(share.amount + share.slope * ((np.arange(height) + 0.5) / height - 0.5), 0, MOST).astype(np.float32)
     peak = _peak(frame)
     now, before = (cv2.multiply(f, 1.0, scale=1.0 / peak, dtype=cv2.CV_32F) for f in (frame, other))
-    # Where nothing changed there is nothing to take away, only noise to make stronger.
-    factor = min(1.0, WIDEST / width)
-    gap = cv2.cvtColor(cv2.absdiff(cv2.GaussianBlur(now, (0, 0), 1 / factor), cv2.GaussianBlur(before, (0, 0), 1 / factor)), cv2.COLOR_RGB2GRAY)
-    if factor < 1:
-        gap = cv2.resize(gap, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-    gap = cv2.GaussianBlur(gap, (0, 0), 2) ** 2
-    needed = gap / (gap + (3 / 255) ** 2)
-    if needed.shape != (height, width):
-        needed = cv2.resize(needed, (width, height), interpolation=cv2.INTER_LINEAR)
+    needed = _where_changed(now, before, 3 / 255)
     if linear:
         now, before = cv2.pow(now, _GAMMA), cv2.pow(before, _GAMMA)
     amount = needed * (rows / (1 - rows))[:, None]
@@ -165,9 +165,36 @@ def unmix(frame: np.ndarray, other: np.ndarray, share: Share, linear: bool = Fal
     return _to_integer(cv2.multiply(out, peak), frame.dtype)
 
 
-def portion(frames: list[np.ndarray]) -> float:
+def _where_changed(a: np.ndarray, b: np.ndarray, least: float) -> np.ndarray:
+    """1 where two pictures differ and 0 where they do not. There is only noise to make stronger there."""
+    height, width = a.shape[:2]
+    factor = min(1.0, WIDEST / width)
+    gap = cv2.cvtColor(cv2.absdiff(cv2.GaussianBlur(a, (0, 0), 1 / factor), cv2.GaussianBlur(b, (0, 0), 1 / factor)), cv2.COLOR_RGB2GRAY)
+    if factor < 1:
+        gap = cv2.resize(gap, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    gap = cv2.GaussianBlur(gap, (0, 0), 2) ** 2
+    needed = gap / (gap + least ** 2)
+    return needed if factor == 1 else cv2.resize(needed, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def _put_together(frames: list[np.ndarray], factors: np.ndarray, own: int, linear: bool, like: np.ndarray) -> np.ndarray:
+    """A film frame, as a sum of frames. ``factors`` are [row, frame], and ``own`` is the one it replaces."""
+    height = like.shape[0]
+    rows = (np.arange(height) + 0.5) / height * len(factors) - 0.5
+    out = np.zeros_like(frames[own])
+    for frame, column in zip(frames, factors.T):
+        if frame is not None:
+            weight = np.interp(rows, np.arange(len(factors)), column).astype(np.float32)
+            out = cv2.accumulateProduct(frame, np.broadcast_to(weight[:, None, None], frame.shape).copy(), out)
+    now, out = (cv2.pow(cv2.max(f, 0), 1 / _GAMMA) if linear else f for f in (frames[own], out))
+    needed = _where_changed(out, now, 1.5 / 255)
+    out = cv2.add(now, cv2.multiply(cv2.subtract(out, now), cv2.merge([needed] * 3)))
+    return _to_integer(cv2.multiply(out, _peak(like)), like.dtype)
+
+
+def portion(frames: list[np.ndarray], fps: float = 0) -> float:
     """How many of these frames, which follow each other, have ghosting. From 0 to 1."""
-    remover = Ghosting(True)
+    remover = Ghosting(True, fps)
     try:
         for frame in frames:
             remover.push(frame)
@@ -193,8 +220,13 @@ class _State:
 class Ghosting:
     """Gives frames back in order, a few later than they were put in."""
 
-    def __init__(self, on: bool):
+    def __init__(self, on: bool, fps: float = 0):
         self.active = on
+        self._finder = rhythm.Finder(fps)
+        self._rhythm: rhythm.Rhythm | None = None
+        self._pushed = self._learned = self._stepped = 0
+        self._past: collections.deque = collections.deque(maxlen=_NEAR)
+        self._full: dict[int, tuple[bool, np.ndarray]] = {}                 # frames in the form they are added up in
         self.shares: collections.deque = collections.deque(maxlen=1000)     # what was taken away from each recent frame
         self._waiting: collections.deque = collections.deque()
         self._state = _State()
@@ -203,8 +235,13 @@ class Ghosting:
     def push(self, frame: np.ndarray) -> list[np.ndarray]:
         if not self.active:
             return [frame]
-        self._waiting.append(self._pool.submit(_Seen, frame))
-        return [self._step()] if len(self._waiting) > REACH + 2 else []
+        self._waiting.append(self._pool.submit(self._see, frame))
+        self._pushed += 1
+        # At the start, gather enough to find a rhythm for the first frames too, if they are not huge.
+        enough = min(rhythm.SPAN, int(1e9 / frame.nbytes)) if self._finder.active and not self._stepped else 0
+        if len(self._waiting) <= max(REACH, enough - 1):
+            return []
+        return [self._step() for _ in range(len(self._waiting) - REACH)]
 
     def flush(self) -> list[np.ndarray]:
         return [self._step() for _ in range(len(self._waiting))]
@@ -213,8 +250,51 @@ class Ghosting:
         if self._pool:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
+    def _see(self, frame: np.ndarray) -> _Seen:
+        seen = _Seen(frame)
+        if self._finder.active:
+            seen.small = self._finder.small(seen.light)
+        return seen
+
     def _step(self) -> np.ndarray:
-        now = self._waiting.popleft().result()
+        number, now = self._stepped, self._waiting.popleft().result()
+        self._stepped += 1
+        if self._finder.active:
+            while self._learned < self._pushed:
+                self._finder.push(self._learned, (now if self._learned == number else self._waiting[self._learned - number - 1].result()).small)
+                self._learned += 1
+            if number % 5 == 0:
+                self._rhythm = self._finder.look()
+        out = self._from_rhythm(number, now) if self._rhythm else None
+        if out is None:
+            out = self._alone(now)
+        self._past.append(now)
+        return out
+
+    def _from_rhythm(self, number: int, now: _Seen) -> np.ndarray | None:
+        """The film frame that this one mostly shows, or None if that is not known."""
+        checked = self._finder.check(self._rhythm, number)
+        if checked is None:
+            return None
+        found, steady = checked
+        around = {number - i: seen for i, seen in enumerate(reversed(self._past), 1)}
+        around |= {number + i: job.result() for i, job in enumerate(list(self._waiting)[:_NEAR], 1)} | {number: now}
+        numbers = np.array([n for n in sorted(around) if n in steady])
+        factors, ghost = rhythm.recipe(found, number, numbers, 64)
+        self._state = _State(favours=self._state.favours)
+        if ghost < 0.01:
+            self.shares.append(Share())
+            return now.frame
+        self.shares.append(Share(ghost, 0.0, 99.0))
+        used = [n for n, column in zip(numbers, factors.T) if np.abs(column).max() > 0.015 or n == number]
+        self._full = {n: v for n, v in self._full.items() if n >= number - _NEAR and v[0] == found.linear}
+        jobs = {n: self._pool.submit(around[n].full, found.linear) for n in used if n not in self._full}
+        self._full |= {n: (found.linear, job.result()) for n, job in jobs.items()}
+        factors = factors[:, np.isin(numbers, used)]
+        return _put_together([self._full[n][1] for n in used], factors / factors.sum(1, keepdims=True), used.index(number), found.linear, now.frame)
+
+    def _alone(self, now: _Seen) -> np.ndarray:
+        """Without a rhythm, every frame is compared with its neighbours."""
         state = self._state
         if state.last and is_cut(state.last[0].layout, now.layout):
             state = self._state = _State(favours=state.favours)
@@ -227,7 +307,7 @@ class Ghosting:
             state.older, state.before = state.before and state.before[1], state.last
         state.first, state.taken = now, ()
         following, previous = None, now
-        for waiting in list(self._waiting)[:REACH]:
+        for waiting in list(self._waiting)[:2]:
             seen = waiting.result()
             if is_cut(previous.layout, seen.layout):
                 break
