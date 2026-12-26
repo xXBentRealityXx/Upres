@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "upres"
+description = "Local AI video upscaling and restoration"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = ["numpy>=2.0", "opencv-python-headless>=5.1", "onnx>=1.17"]
+
+[project.optional-dependencies]
+# Install exactly one of these.
+cpu = ["onnxruntime>=1.24"]
+cuda = ["onnxruntime-gpu[cuda,cudnn]==1.32.0", "onnxruntime-ep-nv-tensorrt-rtx-cu13==0.5.1"]
+test = ["pytest>=8"]
+
+[project.scripts]
+upres = "upres.cli:main"
+
+[tool.setuptools]
+packages = ["upres"]
+
+[tool.setuptools.package-data]
+upres = ["static/*", "*.npz"]
+
+[tool.setuptools.dynamic]
+version = { attr = "upres.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

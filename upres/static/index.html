@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upres</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1><img src="/static/icon.svg" alt="" width="20" height="20"> Upres</h1>
+  <div class="group">
+    <button id="open" class="quiet" disabled>Open video</button>
+    <button id="open-folder" class="quiet" disabled>Open folder</button>
+  </div>
+  <p id="media" class="media"></p>
+  <p id="device" class="device"></p>
+  <button id="version" class="quiet" hidden></button>
+</header>
+
+<main>
+  <section class="work" aria-label="Preview">
+    <div id="stage" class="stage">
+      <div id="layers" class="layers" hidden></div>
+      <canvas id="canvas" hidden></canvas>
+      <span id="tag-before" class="tag left" hidden>Original</span>
+      <span id="tag-after" class="tag right" hidden>Processed</span>
+      <div id="empty" class="empty">
+        <p id="empty-text">Checking your hardware</p>
+        <div class="group">
+          <button id="open2" class="primary" disabled>Open video</button>
+          <button id="open-folder2" class="quiet" disabled>Open folder</button>
+        </div>
+      </div>
+      <div id="watch" class="watch" hidden>
+        <span class="dot"></span><span id="watch-text"></span>
+        <button id="watch-stop" class="link">Stop watching</button>
+      </div>
+      <div id="busy" class="busy" role="status" hidden>
+        <span class="spinner"></span><span id="busy-text"></span>
+        <button id="busy-cancel" class="link">Cancel</button>
+      </div>
+      <div id="notice" class="notice" role="alert" hidden>
+        <span id="notice-text"></span><button id="notice-close" class="link">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="transport" class="transport" hidden>
+      <div class="scrub">
+        <input id="time" type="range" min="0" max="1" step="any" value="0" aria-label="Position">
+        <div id="parts" class="parts" hidden></div>
+      </div>
+      <div class="controls">
+        <output id="clock" class="clock"></output>
+        <div class="group">
+          <button id="preview-frame" class="quiet">Preview frame</button>
+          <button id="preview-clip" class="quiet">Preview 3 s</button>
+          <button id="play" class="quiet" hidden>Pause</button>
+          <label class="check"><input type="checkbox" id="live"> Update automatically</label>
+        </div>
+        <div id="marking" class="group">
+          <button id="mark-in" class="quiet" title="Export starts here">Set start</button>
+          <button id="mark-out" class="quiet" title="Export ends here">Set end</button>
+          <button id="split" class="quiet" title="Divides the video here, to leave a part out or give it its own settings (S)">Split</button>
+          <button id="leave-out" class="quiet" title="Takes the selected part out of the export, or puts it back (Delete)" hidden>Leave out</button>
+          <button id="find-scenes" class="link" title="Splits the video wherever the picture cuts to another scene">Find scenes</button>
+          <button id="parts-clear" class="link" hidden>Whole video</button>
+        </div>
+        <div class="group end">
+          <select id="view" aria-label="Comparison">
+            <option value="split">Split</option>
+            <option value="side">Side by side</option>
+            <option value="after">Processed only</option>
+          </select>
+          <select id="zoom" aria-label="Zoom">
+            <option value="fit">Fit</option>
+            <option value="0.5">50%</option>
+            <option value="1">100%</option>
+            <option value="2">200%</option>
+            <option value="4">400%</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <section id="batch" class="batch" aria-label="Opened videos" hidden>
+      <div class="bar">
+        <p><b id="batch-count"></b> <span id="batch-note" class="note"></span></p>
+        <div class="group">
+          <label class="check" title="Puts all of them in one file, in this order">
+            <input type="checkbox" id="batch-join"> Join into one video</label>
+          <label class="check" title="Measures each video and chooses its clean-up settings, instead of using yours">
+            <input type="checkbox" id="batch-suggest"> Suggest clean-up for each</label>
+          <button type="button" id="batch-close" class="quiet">Close list</button>
+        </div>
+      </div>
+      <ul id="batch-list"></ul>
+    </section>
+
+    <section id="queue" class="queue" aria-label="Exports" hidden>
+      <div class="bar">
+        <p id="queue-text"></p>
+        <div class="group">
+          <label id="sleep-row" class="check" hidden><input type="checkbox" id="sleep"> Sleep when finished</label>
+          <button type="button" id="pause" title="Stops working and frees the graphics card. Nothing is lost, also if you close Upres.">Pause</button>
+          <button type="button" id="cancel-all" class="quiet">Cancel all</button>
+          <button type="button" id="clear-finished" class="quiet">Clear finished</button>
+        </div>
+      </div>
+      <ul id="jobs"></ul>
+    </section>
+  </section>
+
+  <form id="settings" class="settings" aria-label="Settings">
+    <fieldset id="scope" hidden>
+      <legend id="scope-title"></legend>
+      <label class="check"><input type="checkbox" id="scope-own"> <span id="scope-label"></span></label>
+      <p id="scope-note" class="note"></p>
+    </fieldset>
+
+    <fieldset id="presets">
+      <legend>Preset
+        <span><button type="button" id="preset-delete" class="link" hidden>Delete</button>
+        <button type="button" id="preset-save" class="link">Save settings</button></span></legend>
+      <select id="preset" aria-label="Preset"></select>
+      <div id="preset-form" class="stack" hidden>
+        <input type="text" id="preset-name" maxlength="60" placeholder="Name, such as Old family DVDs" aria-label="Preset name" autocomplete="off">
+        <div class="group">
+          <button type="button" id="preset-ok" class="primary">Save</button>
+          <button type="button" id="preset-cancel" class="quiet">Cancel</button>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset id="screen">
+      <legend>Filmed off a screen <button type="button" id="screen-toggle" class="link" disabled>Set up</button></legend>
+      <div id="screen-body" class="stack" hidden>
+        <p id="screen-note" class="note"></p>
+        <div class="group">
+          <button type="button" id="corners-edit" class="quiet">Adjust corners</button>
+          <button type="button" id="corners-find" class="quiet">Find again</button>
+        </div>
+        <label class="row"><span>Shape</span>
+          <select name="shape">
+            <option value="auto">Automatic</option>
+            <option value="16:9">16:9, TV and video</option>
+            <option value="1.85:1">1.85:1, film</option>
+            <option value="2:1">2:1</option>
+            <option value="2.39:1">2.39:1, wide film</option>
+            <option value="4:3">4:3, older TV</option>
+          </select></label>
+        <label class="check"><input type="checkbox" name="follow"> Follow the screen if the camera moves</label>
+        <div data-slider="banding" data-label="Reduce flicker and bands"></div>
+      </div>
+    </fieldset>
+
+    <fieldset id="frame" disabled>
+      <legend>Crop and turn <button type="button" id="frame-reset" class="link" hidden>Reset</button></legend>
+      <div class="group wrap">
+        <button type="button" id="crop" class="quiet">Crop</button>
+        <button type="button" id="bars" class="quiet">Remove black bars</button>
+        <button type="button" id="turn-left" class="quiet">Turn left</button>
+        <button type="button" id="turn-right" class="quiet">Turn right</button>
+      </div>
+      <p id="frame-note" class="note" hidden></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Enhance <button type="button" id="compare" class="link" disabled>Compare models</button></legend>
+      <label class="row"><span>AI model</span><select name="model"></select></label>
+      <p id="model-note" class="note"></p>
+      <div class="group">
+        <button type="button" id="model-add" class="link" title="Community models in .pth or .safetensors files, of the types ESRGAN, Compact and SPAN. You can also drop one onto the window.">Add a model</button>
+        <button type="button" id="model-remove" class="link" hidden>Remove this model</button>
+        <input type="file" id="model-file" accept=".pth,.pt,.safetensors" multiple hidden>
+      </div>
+      <div data-slider="ai_denoise" data-label="Smoothing" data-low="Keep texture" data-high="Smooth"></div>
+      <div data-slider="original" data-label="Blend in original"></div>
+      <div data-slider="faces" data-label="Restore faces"></div>
+      <p id="faces-note" class="note" hidden></p>
+      <label class="row"><span>Size</span>
+        <select name="size">
+          <option value="1x">Same size, clean only</option>
+          <option value="2x">2x</option>
+          <option value="4x">4x</option>
+          <option value="1080p">Full HD (1080p)</option>
+          <option value="1440p">QHD (1440p)</option>
+          <option value="2160p">4K (2160p)</option>
+          <option value="4320p">8K (4320p)</option>
+        </select></label>
+      <p id="size-note" class="note"></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Clean up <button type="button" id="analyze" class="link" disabled>Suggest settings</button></legend>
+      <p id="findings" class="note" hidden></p>
+      <div data-slider="denoise" data-label="Noise reduction"></div>
+      <div data-slider="deblock" data-label="Compression blocks"></div>
+      <div data-slider="flicker" data-label="Flicker reduction"></div>
+      <div data-slider="dust" data-label="Dust and dropouts"></div>
+      <div data-slider="scratches" data-label="Film scratches"></div>
+      <p id="film-note" class="note" hidden></p>
+      <label class="check" title="Trails behind things that move, and double images. Common in filmed screens, converted video and copies of tapes."><input type="checkbox" name="ghosting"> <span>Remove ghosting</span></label>
+      <label class="row"><span>Interlacing</span>
+        <select name="deinterlace">
+          <option value="auto">Detect and fix</option>
+          <option value="off">Leave as is</option>
+          <option value="on">Deinterlace</option>
+          <option value="double">Deinterlace, double frame rate</option>
+          <option value="telecine">Restore film (telecine)</option>
+        </select></label>
+      <label class="check" title="For home videos on tape, DVDs and TV recordings. Has no effect on other video."><input type="checkbox" name="ai_deinterlace"> <span>Rebuild interlaced lines with AI</span></label>
+      <p id="lines-note" class="note" hidden></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Motion</legend>
+      <div data-slider="stabilize" data-label="Stabilize"></div>
+      <label class="row"><span>Frame rate</span>
+        <select name="fps">
+          <option value="source">Same as source</option>
+          <option value="2x">Double</option>
+          <option value="4x">Four times</option>
+          <option value="24">24 fps</option>
+          <option value="25">25 fps</option>
+          <option value="30">30 fps</option>
+          <option value="50">50 fps</option>
+          <option value="60">60 fps</option>
+          <option value="120">120 fps</option>
+        </select></label>
+      <label class="row"><span>Speed</span>
+        <select name="slow">
+          <option value="1">Normal</option>
+          <option value="2">2x slower</option>
+          <option value="4">4x slower</option>
+          <option value="8">8x slower</option>
+        </select></label>
+      <p id="motion-note" class="note" hidden></p>
+    </fieldset>
+
+    <fieldset id="color">
+      <legend>Color <button type="button" id="color-reset" class="link">Reset</button></legend>
+      <p id="color-note" class="note" hidden>These controls work on standard video only. This one is HDR.</p>
+      <div data-slider="auto_color" data-label="Auto correct"></div>
+      <div data-slider="blacks" data-label="Deepen blacks"></div>
+      <div data-slider="reds" data-label="Restore reds"></div>
+      <div data-slider="brightness" data-label="Brightness" data-both></div>
+      <div data-slider="contrast" data-label="Contrast" data-both></div>
+      <div data-slider="saturation" data-label="Saturation" data-both></div>
+      <div data-slider="warmth" data-label="Warmth" data-both data-low="Cooler" data-high="Warmer"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Finish</legend>
+      <div data-slider="sharpen" data-label="Sharpen"></div>
+      <div data-slider="grain" data-label="Film grain"></div>
+    </fieldset>
+
+    <fieldset id="sound">
+      <legend>Sound <button type="button" id="listen" class="link">Listen</button></legend>
+      <p id="sound-note" class="note" hidden>This video has no sound.</p>
+      <div data-slider="hiss" data-label="Reduce hiss and noise"></div>
+      <label class="check"><input type="checkbox" name="hum"> Remove mains hum</label>
+      <div data-slider="echo" data-label="Reduce room echo"></div>
+      <div data-slider="level" data-label="Even out volume"></div>
+      <label id="hear-original" class="check" hidden><input type="checkbox"> Hear the original</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Export</legend>
+      <label class="row"><span>Format</span><select name="codec"></select></label>
+      <label class="row"><span>Quality</span>
+        <select name="quality">
+          <option value="best">Best, large files</option>
+          <option value="high">High</option>
+          <option value="smaller">Smaller files</option>
+        </select></label>
+      <label class="row"><span>Color depth</span>
+        <select name="depth">
+          <option value="auto">Match source</option>
+          <option value="8">8-bit</option>
+          <option value="10">10-bit</option>
+        </select></label>
+      <label class="row"><span>HDR</span>
+        <select name="hdr">
+          <option value="off">Off</option>
+          <option value="400">Subtle highlights</option>
+          <option value="600">Bright highlights</option>
+          <option value="1000">Very bright highlights</option>
+        </select></label>
+      <p id="hdr-note" class="note" hidden></p>
+      <label class="check"><input type="checkbox" name="hardware"> <span id="hardware-label">Encode on the GPU</span></label>
+      <label class="stack"><span>Save in</span>
+        <span class="with-button"><input type="text" id="folder" spellcheck="false" autocomplete="off">
+        <button type="button" id="choose-folder" class="quiet">Choose</button></span></label>
+    </fieldset>
+
+    <div class="export"><button type="submit" id="export" class="primary" disabled>Export video</button></div>
+  </form>
+</main>
+
+<dialog id="picker" aria-labelledby="picker-title">
+  <h2 id="picker-title"></h2>
+  <form id="picker-go" class="with-button"><input type="text" id="picker-path" aria-label="Folder" spellcheck="false" autocomplete="off">
+    <button class="quiet">Go</button></form>
+  <div class="picker-body">
+    <ul id="picker-places" class="places"></ul>
+    <ul id="picker-list" class="files"></ul>
+  </div>
+  <p id="picker-error" class="error" hidden></p>
+  <div class="picker-actions">
+    <button id="picker-cancel" class="quiet">Cancel</button>
+    <button id="picker-choose" class="primary">Use this folder</button>
+  </div>
+</dialog>
+
+<dialog id="comparison" class="comparison" aria-labelledby="comparison-title">
+  <div class="bar">
+    <h2 id="comparison-title">Compare models</h2>
+    <button type="button" id="comparison-close" class="quiet">Close</button>
+  </div>
+  <div class="bar">
+    <div id="comparison-models" class="group choices"></div>
+    <div class="group">
+      <select id="comparison-zoom" aria-label="Zoom">
+        <option value="fit">Fit</option>
+        <option value="1">100%</option>
+        <option value="2">200%</option>
+        <option value="4">400%</option>
+      </select>
+      <button type="button" id="comparison-start" class="primary">Compare</button>
+    </div>
+  </div>
+  <div id="panes" class="panes"></div>
+  <div class="bar"><p id="comparison-note" class="note" role="status"></p><button type="button" id="comparison-cancel" class="link" hidden>Cancel</button></div>
+</dialog>
+
+<dialog id="sleeping" class="small" aria-labelledby="sleeping-title">
+  <h2 id="sleeping-title">All exports are finished</h2>
+  <p>The computer goes to sleep in <b id="sleeping-time"></b> seconds.</p>
+  <div class="picker-actions">
+    <button type="button" id="sleep-now" class="quiet">Sleep now</button>
+    <button type="button" id="stay-awake" class="primary">Stay awake</button>
+  </div>
+</dialog>
+<dialog id="update" class="small" aria-labelledby="update-title">
+  <h2 id="update-title">Updates</h2>
+  <p id="update-text" role="status"></p>
+  <pre id="update-notes" hidden></pre>
+  <p id="update-error" class="error" role="alert" hidden></p>
+  <div class="group">
+    <button type="button" id="update-go" class="primary" hidden></button>
+    <button type="button" id="update-cancel" class="quiet" hidden>Cancel</button>
+    <button type="button" id="update-file" class="quiet">Choose a downloaded update</button>
+  </div>
+  <form id="update-form" class="stack">
+    <label for="update-page">Look for updates on this GitHub page</label>
+    <span class="with-button"><input type="text" id="update-page" placeholder="github.com/name/upres" spellcheck="false" autocomplete="off">
+    <button class="quiet">Check now</button></span>
+  </form>
+  <div class="picker-actions"><button type="button" id="update-close" class="quiet">Close</button></div>
+</dialog>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

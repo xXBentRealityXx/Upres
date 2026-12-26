@@ -1,0 +1,180 @@
+"""Video filmed off a projector screen."""
+
+import dataclasses
+import subprocess
+
+import cv2
+import numpy as np
+import pytest
+
+from upres import ffmpeg, screen
+from upres.analyze import analyze
+from upres.pipeline import Settings, SettingsError, output_size, preview_frame, process
+
+FAST = {"model": "none", "size": "1x", "codec": "h264", "quality": "high", "hardware": False}
+W, H = 640, 360
+CORNERS = np.array([[0.20, 0.18], [0.82, 0.12], [0.84, 0.86], [0.17, 0.80]])
+
+
+def movie(count, seed=1):
+    """A picture with shapes in it that slides slowly, as film cameras do."""
+    noise = np.random.default_rng(seed).integers(0, 256, (260, 640, 3), np.uint8)
+    base = cv2.normalize(cv2.GaussianBlur(noise, (0, 0), 7), None, 70, 235, cv2.NORM_MINMAX)
+    return [np.ascontiguousarray(base[10:235, 20 + 2 * i:420 + 2 * i]) for i in range(count)]
+
+
+def filmed(frames, places, bands=0.0, vertical=False):
+    out = []
+    for i, (frame, corners) in enumerate(zip(frames, places)):
+        source = np.float32([[0, 0], [400, 0], [400, 225], [0, 225]]) - 0.5
+        matrix = cv2.getPerspectiveTransform(source, np.float32(corners * (W, H)) - 0.5)
+        picture = cv2.warpPerspective(frame, matrix, (W, H), flags=cv2.INTER_LINEAR, borderValue=(9, 9, 9)).astype(float)
+        length = W if vertical else H
+        gain = 1 + bands * np.sin(2 * np.pi * (2.2 * np.arange(length) / length + 0.21 * i))
+        picture *= gain[None, :, None] if vertical else gain[:, None, None]
+        picture += np.random.default_rng(i).normal(0, 2, picture.shape)
+        out.append(picture.clip(0, 255).astype(np.uint8))
+    return out
+
+
+@pytest.fixture
+def save(tmp_path):
+    def build(frames, name="film.mkv"):
+        height, width = frames[0].shape[:2]
+        subprocess.run([ffmpeg.tool("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                        f"{width}x{height}", "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv444p",
+                        "-vf", "scale=out_color_matrix=bt709", "-colorspace", "bt709", str(tmp_path / name)],
+                       input=b"".join(map(bytes, frames)), check=True)
+        return ffmpeg.probe(str(tmp_path / name))
+
+    return build
+
+
+def walk(count, size=4.0):
+    steps = np.cumsum(np.random.default_rng(3).normal(0, size, (count, 2)), axis=0)
+    return CORNERS + (steps / (W, H))[:, None]
+
+
+def pixels(difference):
+    return np.abs(difference * (W, H)).max()
+
+
+def test_screen_is_found(save):
+    info = save(filmed(movie(12), [CORNERS] * 12))
+    marks = screen.find(info, 0.2)
+    assert pixels(marks.corners - CORNERS) < 2.5
+    assert marks.time == pytest.approx(0.2)
+
+
+def test_nothing_is_found_without_a_screen(save):
+    dark = [np.full((H, W, 3), 12, np.uint8)] * 12
+    assert screen.find(save(dark), 0.1) is None
+
+
+def test_a_dark_scene_is_found_from_brighter_ones(save):
+    frames = movie(40)
+    frames[:8] = [f // 30 for f in frames[:8]]
+    marks = screen.find(save(filmed(frames, [CORNERS] * 40)), 0.0)
+    assert marks is not None and pixels(marks.corners - CORNERS) < 3
+
+
+@pytest.mark.parametrize("shape", [4 / 3, 16 / 9, 2.39])
+def test_true_proportions_are_recovered(shape):
+    turn = cv2.Rodrigues(np.array([0.15, 0.0, 0.0]))[0] @ cv2.Rodrigues(np.array([0.0, 0.35, 0.0]))[0]
+    points = np.array([[-shape, -1, 0], [shape, -1, 0], [shape, 1, 0], [-shape, 1, 0]]) @ turn.T + (0, 0, 6)
+    corners = points[:, :2] / points[:, 2:] * 1500 / (1920, 1080) + 0.5
+    assert screen.proportions(corners, 1920, 1080) == pytest.approx(shape)
+
+
+def test_flattened_size(save):
+    info = dataclasses.replace(save(movie(2)), width=1920, height=1080, display_width=1920, display_height=1080)
+    marks = str(screen.Marks(np.array([[.25, .25], [.75, .25], [.75, .75], [.25, .75]])))
+    assert output_size(info, Settings(size="1x", corners=marks)) == (960, 540)
+    assert output_size(info, Settings(size="1x", corners=marks, shape="4:3")) == (960, 720)
+    assert output_size(info, Settings(size="2160p", corners=marks)) == (3840, 2160)
+
+
+@pytest.mark.parametrize("inset", [0.0, 0.012])
+def test_moving_screen_is_followed(save, inset):
+    places = walk(40)
+    info = save(filmed(movie(40), places))
+    # Corners placed inside the edge on purpose must stay that far inside.
+    wanted = places + inset * (places.mean(axis=1, keepdims=True) - places)
+    marks = screen.Marks(wanted[20], 20 / 30)
+    decoder = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=640)
+    result = screen.measure(info, decoder, 30, corners=str(marks), shape="16:9", follow=True, banding=0)
+    assert pixels(places - places[20]) > 15
+    assert np.percentile(np.abs((result._corners - wanted) * (W, H)), 95) < 1.0
+
+
+def test_following_survives_darkness(save):
+    frames, places = movie(40), walk(40, 1.0)
+    frames[12:20] = [np.full_like(f, 9) for f in frames[12:20]]
+    info = save(filmed(frames, places))
+    decoder = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=640)
+    result = screen.measure(info, decoder, 30, corners=str(screen.Marks(places[0])), shape="16:9", follow=True, banding=0)
+    assert pixels(result._corners[25:] - places[25:]) < 1.5
+
+
+def test_a_tripod_gives_a_perfectly_still_picture(save):
+    info = save(filmed(movie(20), [CORNERS] * 20))
+    decoder = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=640)
+    result = screen.measure(info, decoder, 30, corners=str(screen.Marks(CORNERS)), shape="16:9", follow=True, banding=0)
+    assert np.ptp(result._corners, axis=0).max() == 0
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_bands_are_evened_out(vertical):
+    count = 40
+    clean, dirty = (filmed([movie(1)[0]] * count, [CORNERS] * count, b, vertical) for b in (0.0, 0.12))
+    result = screen.measure(None, dirty, 30, corners="", shape="auto", follow=False, banding=1.0)
+    inside = np.s_[120:240, 200:480]
+    error = lambda frames: np.mean([np.abs(cv2.blur(a[inside], (9, 9)).astype(float)  # noqa: E731
+                                           - cv2.blur(b[inside], (9, 9))).mean() for a, b in zip(frames, clean[10:-10])])
+    assert error([result(i, f) for i, f in enumerate(dirty)][10:-10]) < 0.35 * error(dirty[10:-10])
+
+
+def test_fades_and_cuts_are_not_flicker():
+    still, other = movie(1)[0], movie(1, seed=2)[0]
+    fade = [(still * (0.3 + 0.02 * i)).astype(np.uint8) for i in range(30)] + [other] * 20
+    result = screen.measure(None, fade, 30, corners="", shape="auto", follow=False, banding=1.0)
+    changes = [np.abs(result(i, f).astype(float) - f).mean() / f.mean() for i, f in enumerate(fade)]
+    assert max(changes[11:19]) < 0.02 and max(changes[30:]) < 0.02
+
+
+def test_whole_pipeline_shows_the_movie(save, tmp_path, decode):
+    frames, places = movie(30), walk(30, 2.0)
+    info = save(filmed(frames, places, bands=0.08))
+    settings = Settings(corners=str(screen.Marks(places[0])), shape="16:9", banding=1.0, fps="2x", **FAST)
+    out = decode(process(info, tmp_path / "o.mp4", settings))[::2]
+    assert len(out) == 30 and abs(out[0].shape[1] / out[0].shape[0] - 16 / 9) < 0.02
+    for i in (8, 15, 22):
+        want = cv2.resize(frames[i], out[i].shape[1::-1], interpolation=cv2.INTER_CUBIC)
+        assert np.abs(out[i].astype(int) - want)[8:-8, 8:-8].mean() < 6
+    before, after = preview_frame(info, 15 / 30, settings)
+    assert before.shape == after.shape == out[0].shape
+    assert np.abs(after.astype(int) / (257 if after.dtype != np.uint8 else 1) - out[15]).mean() < 5
+
+
+def test_comparison_clip_pairs_the_straightened_original(save, tmp_path, decode):
+    info = save(filmed(movie(12), [CORNERS] * 12))
+    settings = Settings(corners=str(screen.Marks(CORNERS)), shape="16:9", contrast=0.3, **FAST)
+    out = decode(process(info, tmp_path / "o.mp4", settings, compare="h264"))
+    top, bottom = np.split(out[5], 2)
+    assert len(out) == 12 and 0.8 < np.corrcoef(top.ravel(), bottom.ravel())[0, 1]
+
+
+def test_suggestions_ignore_the_dark_room(save):
+    faded = [(f * 0.7 + 60).astype(np.uint8) for f in movie(60)]
+    info = save(filmed(faded, [CORNERS] * 60))
+    result = analyze(info, str(screen.Marks(CORNERS)))
+    assert "Greyed blacks" in result["findings"] and "Shaky camera" not in result["findings"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"corners": "1,2,3"}, {"corners": "a"}, {"corners": "0,0,1,0,1,1,0,nan"}, {"corners": "0,0,1,0,1,1,0,2"},
+    {"corners": "0,0,0,1,1,1,1,0"}, {"corners": "0,0,1,0,0.2,0.2,0,1"}, {"shape": "3:3"}, {"banding": 2}, {"echo": -1},
+    {"corners": ".1,.1,.9,.1,.9,.9,.1,.9", "stabilize": 0.5}])
+def test_bad_screen_settings(bad):
+    with pytest.raises(SettingsError):
+        Settings.parse(bad)
