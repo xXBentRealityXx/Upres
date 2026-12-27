@@ -82,6 +82,11 @@ def build_parser(only_given: bool = False) -> argparse.ArgumentParser:
     run.add_argument("--no-follow", dest="follow", action="store_false", help="the camera stood still, do not track it")
     run.add_argument("--match", metavar="PICTURE@TIME", default="", help="take the colors from a good picture of one moment, "
                      "and say about when that is, such as frame.png@1:23")
+    run.add_argument("--match-trailer", metavar="VIDEO", default="", help="take the colors from the scenes that a trailer or clip in good quality "
+                     "shares with the video")
+    run.add_argument("--match-strength", type=_strength, default=1.0, help="how far to go towards that picture")
+    run.add_argument("--room-light", type=_offset, default=0.0, help="with --screen-color: from -1 to 1, take less or more light away than was measured")
+    run.add_argument("--edges", type=_offset, default=0.0, help="brighter or darker edges, from -1 to 1")
     run.add_argument("--banding", type=_strength, default=0.0, help="even out flicker and rolling bands")
     run.add_argument("--screen-color", type=_strength, default=0.0, help="give a filmed screen its blacks and colors back")
     run.add_argument("--sharpen", type=_strength, default=0.0)
@@ -233,7 +238,7 @@ def _run(args, argv: list[str] | None) -> int:
         print(f"Leaving out {skipped} videos that Upres made")
     names = ("model size ai_denoise original deinterlace ai_deinterlace deblock ghosting dust scratches denoise flicker sharpen grain codec quality "
              "auto_color blacks reds brightness contrast saturation warmth "
-             "faces stabilize fps slow hiss hum level echo corners shape follow banding screen_color "
+             "faces stabilize fps slow hiss hum level echo corners shape follow banding screen_color room_light edges match_strength "
              "depth hdr device tile start end turn crop").split()
     options = {name: getattr(args, name) for name in names} | {"hardware": not args.software}
     if preset:
@@ -295,6 +300,8 @@ def _run(args, argv: list[str] | None) -> int:
                 print(f"{Path(source).name}: {', '.join(result['findings'])}")
                 chosen |= {k: v for k, v in result["settings"].items() if k != "size"}
             settings = pipeline.Settings.parse(chosen)
+            if args.match and args.match_trailer:
+                raise pipeline.SettingsError("Use either --match or --match-trailer")
             if args.match:
                 picture, _, moment = args.match.rpartition("@")
                 try:
@@ -303,6 +310,10 @@ def _run(args, argv: list[str] | None) -> int:
                     raise pipeline.SettingsError("Write --match as a picture and a time, such as frame.png@1:23") from None
                 pairs, time_ = pipeline.match_picture(original, settings, match.read(picture), time_)
                 print(f"{Path(source).name}: found that picture at {time_:.2f} s")
+                settings = pipeline.Settings.parse(dataclasses.asdict(settings) | {"match": str(match.fit(pairs))})
+            if args.match_trailer:
+                pairs, times = pipeline.match_video(original, settings, args.match_trailer)
+                print(f"{Path(source).name}: found {len(times)} scene{'s' * (len(times) != 1)} of the trailer, at {', '.join(f'{t:.1f}' for t in sorted(times))} s")
                 settings = pipeline.Settings.parse(dataclasses.asdict(settings) | {"match": str(match.fit(pairs))})
             if args.join:
                 clips.append(edit.Clip(original, settings))

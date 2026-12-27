@@ -268,18 +268,36 @@ class _Process:
         self.process.wait()
 
 
+def key_frames_every(info: VideoInfo) -> float:
+    """The longest time between two frames that can be read by themselves, near the start of a video, in seconds."""
+    try:
+        out, _ = run(["-v", "error", "-select_streams", "V:0", "-read_intervals", "%+40", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", info.path],
+                  tool_name="ffprobe", timeout=30)
+    except (FFmpegError, subprocess.TimeoutExpired):
+        return float("inf")
+    times = []
+    for line in out.splitlines():
+        time, flags = (line.split(",") + [""])[:2]
+        if "K" in flags and time not in ("", "N/A"):
+            times.append(float(time))
+    return float(np.diff(np.sort(times)).max()) if len(times) > 2 else float("inf")
+
+
 _SEEKABLE = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 
 
 class Decoder:
     """Iterates over a video as RGB arrays at a constant frame rate."""
 
+    RARELY = 2
+
     def __init__(self, info: VideoInfo, cleanup: Cleanup, *, bits: int = 8,
                  start: float = 0.0, duration: float | None = None, first: int = 0, grey_width: int = 0,
-                 small_width: int = 0):
+                 small_width: int = 0, rarely: bool | None = None):
         """``first`` leaves out that many frames, and gives exactly the frames that would have followed.
 
         ``grey_width`` and ``small_width`` ask for small 8-bit greyscale or RGB copies instead.
+        With ``rarely``, there are only ``RARELY`` frames per second. If it is True, they are key frames, which is a lot faster.
         """
         self.shape = (info.height, info.width, 3)
         if grey_width:
@@ -309,7 +327,10 @@ class Decoder:
         elif small_width:
             self.shape = (max(32, round(info.height * small_width / info.width)), small_width, 3)
             filters[-2:] = [f"scale={small_width}:{self.shape[0]}:{matrix}out_range=pc:flags=area", "format=rgb24"]
-        args = ["-ss", f"{start:.6f}"] if start > 0 else []
+        if rarely is not None:
+            filters = [f"fps={self.RARELY}:start_time=0:round=near" if f.startswith("fps=") else f for f in filters]
+        args = ["-skip_frame", "nokey"] if rarely else []
+        args += ["-ss", f"{start:.6f}"] if start > 0 else []
         if duration is not None:
             args += ["-t", f"{duration:.6f}"]
         self._ffmpeg = _Process([*args, "-i", info.path, "-map", "0:V:0", "-vf", ",".join(filters),

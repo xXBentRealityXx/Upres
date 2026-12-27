@@ -19,17 +19,22 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
+from . import smear
+
 SPAN = 30                       # frames that are looked at together
 FEWEST = 12
 BANDS = 8                       # the picture is measured in this many strips, from top to bottom
 _FILMS = (24.0, 25.0)           # frame rates that things are made in
 _SHORTEST = 0.25                # exposure. Smooth motion can look like a shorter one, and that mixes few frames anyway.
 _NOISE = 0.004                  # its strength next to that of the picture, squared
+_LITTLE = 3e-5                  # the same for pictures that were smoothed
 _PHASE = 0.05
 _EXPOSURES = np.array([0.05, 0.2, 0.35, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
 _ROLLS = np.arange(-10, 11) / 10
 _FIND, _KEEP = 0.3, 0.55        # how much worse other numbers must be, to believe these at first and later on
 _SAME = 1e3
+_SURE, _MAYBE = (1.0, 0.001), (1.3, 0.02)      # how much worse a rhythm may fit than the best one
+_HEIGHTS = (np.arange(BANDS) + 0.5) / BANDS - 0.5
 
 
 @dataclass(frozen=True)
@@ -61,13 +66,13 @@ def _shares(pulldown: bool, begin: np.ndarray, length: float) -> np.ndarray:
     return np.maximum(share, 0) / length
 
 
-def _surprise(shares: np.ndarray) -> np.ndarray:
+def _surprise(shares: np.ndarray, noise: float = _NOISE) -> np.ndarray:
     """A matrix that tells how unexpected frames are if they hold these ``shares``."""
-    return _surprise_of(shares @ np.swapaxes(shares, -1, -2))
+    return _surprise_of(shares @ np.swapaxes(shares, -1, -2), noise)
 
 
-def _surprise_of(common: np.ndarray) -> np.ndarray:
-    return _NOISE * np.linalg.inv(_NOISE * np.eye(common.shape[-1]) + common + _SAME)
+def _surprise_of(common: np.ndarray, noise: float = _NOISE) -> np.ndarray:
+    return noise * np.linalg.inv(noise * np.eye(common.shape[-1]) + common + _SAME)
 
 
 @functools.lru_cache(64)
@@ -98,14 +103,29 @@ class Finder:
         self._products = np.zeros((2, BANDS, SPAN, SPAN), np.float32)        # of all pairs, at number % SPAN
         self._found: Rhythm | None = None
         self._hopeful: Rhythm | None = None
+        self._latest: Rhythm | None = None      # what ``check`` found last
+        self._raw: collections.deque = collections.deque(maxlen=SPAN + 1)    # (number, picture) as they came
+        self._smears = smear.Finder()
+
+    @property
+    def smear(self) -> smear.Smear | None:
+        """What the camera's own noise reduction did, if it did anything."""
+        return self._smears.found
 
     @staticmethod
     def small(light: np.ndarray) -> np.ndarray:
         """What ``push`` needs, from a picture with brightness from 0 to 1."""
-        rows = cv2.resize(light, (240, 17 * BANDS), interpolation=cv2.INTER_AREA)
-        return np.stack([rows, np.maximum(rows, 0) ** 2.2]).reshape(2, BANDS, -1).astype(np.float32)
+        return cv2.resize(light, (240, 17 * BANDS), interpolation=cv2.INTER_AREA)
 
-    def push(self, number: int, small: np.ndarray):
+    def push(self, number: int, picture: np.ndarray):
+        before = self._raw[-1][1] if self._raw else picture
+        self._raw.append((number, picture))
+        self._add(number, picture, before)
+
+    def _add(self, number: int, picture: np.ndarray, before: np.ndarray):
+        if self.smear:
+            picture = self.smear.undo(picture, before)
+        small = np.stack([picture, np.maximum(picture, 0) ** 2.2]).reshape(2, BANDS, -1).astype(np.float32)
         self._known.append((number, small))
         for other, picture in self._known:
             product = np.einsum("wbk,wbk->wb", small, picture)
@@ -113,8 +133,19 @@ class Finder:
 
     def look(self) -> Rhythm | None:
         """The rhythm of the last frames, or None if there is none."""
-        found = self._look()
+        found, before = self._look(), self.smear
+        if found and self._smears.look(self._raw, found.linear, lambda grams, numbers: self._unexplained(found, grams, numbers)) != before:
+            raw = list(self._raw)
+            self._known.clear()
+            for (_n, last), (number, picture) in zip(raw, raw[1:]):
+                self._add(number, picture, last)
+            found = self._look()
         return found if found and found.exposure >= _SHORTEST else None
+
+    def _unexplained(self, found: Rhythm, products: np.ndarray, numbers: np.ndarray) -> float:
+        """How much of what changes does not follow from the rhythm, at best."""
+        rhythm = self._refine(found, products, numbers, noise=_LITTLE)
+        return float((_surprise(rhythm.shares(numbers, _HEIGHTS), _LITTLE) * products).sum())
 
     def _look(self) -> Rhythm | None:
         count = len(self._known)
@@ -160,7 +191,11 @@ class Finder:
         Returns the rhythm for this frame and the frames around it that keep to it, or None.
         """
         known = range(self._known[0][0], self._known[-1][0] + 1)
-        best, clear = None, 0.35
+        best, clear, fallback = None, 0.35, None
+        # Cameras also change the exposure. What fits the frame before is likely to fit this one.
+        likely = [found]
+        if self._latest and (self._latest.pulldown, self._latest.rate, self._latest.linear) == (found.pulldown, found.rate, found.linear):
+            likely.append(self._latest)
         for before, after in ((5, 5), (9, 1), (1, 9)):
             numbers = np.arange(max(known.start, number - before), min(known.stop, number + after + 1))
             if len(numbers) < 9:
@@ -169,17 +204,34 @@ class Finder:
             products = self._products[int(found.linear)][:, at[:, None], at[None]].astype(np.float64)
             products -= products.mean(1, keepdims=True)
             products -= products.mean(2, keepdims=True)
-            phases = found.phase + np.arange(0, 2 if found.pulldown else 1, _PHASE)
-            heights = (np.arange(BANDS) + 0.5) / BANDS - 0.5
-            shares = (replace(found, phase=p).shares(numbers, heights) for p in phases)
-            left = np.einsum("pbij,bij->p", _surprise_of(np.stack([s @ s.transpose(0, 2, 1) for s in shares])), products)
             around = range(int(numbers[0]), int(numbers[-1]) + 1)
-            if left[0] <= 1.3 * left.min() + 0.02 * np.median(left):
-                return found, around
-            now = float(left.min() / np.median(left))
-            if now < clear:
-                best, clear = (replace(found, phase=float(phases[left.argmin()])), around), now
+            left, start = self._local(products, found, int(numbers[0]))
+            least, middle = float(left.min()), float(np.median(left))
+            for rhythm in likely:
+                usual = float((_surprise(rhythm.shares(numbers, _HEIGHTS)) * products).sum())
+                if usual <= _SURE[0] * least + _SURE[1] * middle:
+                    self._latest = rhythm
+                    return rhythm, around
+                if fallback is None and usual <= _MAYBE[0] * least + _MAYBE[1] * middle:
+                    fallback = rhythm, around
+            if least / middle < clear:
+                exposure, phase = np.unravel_index(left.argmin(), left.shape)
+                other = replace(found, exposure=float(_EXPOSURES[exposure]), phase=float((start + phase * _PHASE) % 2))
+                best, clear = (self._refine(other, products, numbers, ("phase", "exposure")), around), least / middle
+        best = best or fallback
+        self._latest = best[0] if best else None
         return best
+
+    @staticmethod
+    def _local(products: np.ndarray, found: Rhythm, first: int) -> tuple[np.ndarray, float]:
+        """How unexpected a few frames are, as [exposure, phase], and what the first phase stands for."""
+        table = _table(found.pulldown, found.rate, products.shape[-1])
+        left = np.einsum("epk,bk->bep", table, products.reshape(BANDS, -1).astype(np.float32), optimize=True)
+        total = np.zeros(left.shape[1:])
+        for band, shift in enumerate(found.roll * found.rate * _HEIGHTS / _PHASE):
+            whole = int(np.floor(shift))
+            total += (1 - shift + whole) * np.roll(left[band], -whole, 1) + (shift - whole) * np.roll(left[band], -whole - 1, 1)
+        return total, -first * found.rate
 
     @staticmethod
     def _alike(a: Rhythm, b: Rhythm, number: int) -> bool:
@@ -193,10 +245,9 @@ class Finder:
         table = _table(pulldown, rate, count)
         left = np.einsum("epk,bk->bep", table, products.reshape(BANDS, -1).astype(np.float32), optimize=True)
         phases = left.shape[2]
-        heights = (np.arange(BANDS) + 0.5) / BANDS - 0.5
         total = np.zeros((len(_ROLLS), *left.shape[1:]))
         for i, roll in enumerate(_ROLLS):
-            for band, shift in enumerate(roll * rate * heights / _PHASE):
+            for band, shift in enumerate(roll * rate * _HEIGHTS / _PHASE):
                 whole = int(np.floor(shift))
                 total[i] += (1 - shift + whole) * np.roll(left[band], -whole, 1) + (shift - whole) * np.roll(left[band], -whole - 1, 1)
         at = np.unravel_index(total.argmin(), total.shape)
@@ -204,17 +255,18 @@ class Finder:
         return Rhythm(pulldown, rate, at[2] * _PHASE, float(_EXPOSURES[at[1]]), float(_ROLLS[at[0]])), clear
 
     @staticmethod
-    def _refine(rhythm: Rhythm, products: np.ndarray) -> Rhythm:
-        numbers, heights = np.arange(products.shape[-1]), (np.arange(BANDS) + 0.5) / BANDS - 0.5
+    def _refine(rhythm: Rhythm, products: np.ndarray, numbers: np.ndarray | None = None,
+                names: tuple = ("phase", "exposure", "roll"), noise: float = _NOISE) -> Rhythm:
+        numbers = np.arange(products.shape[-1]) if numbers is None else numbers
 
         def left(r: Rhythm) -> float:
-            return float((_surprise(r.shares(numbers, heights)) * products).sum())
+            return float((_surprise(r.shares(numbers, _HEIGHTS), noise) * products).sum())
 
         best = left(rhythm)
         steps = {"phase": 0.025, "exposure": 0.05, "roll": 0.05}
         for _ in range(4):
-            for name, step in steps.items():
-                here = getattr(rhythm, name)
+            for name in names:
+                here, step = getattr(rhythm, name), steps[name]
                 for value in (here - step, here + step):
                     if name == "exposure" and not 0.02 <= value <= 1:
                         continue

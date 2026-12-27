@@ -156,7 +156,7 @@ class Job:
 EDITS = ("turn", "crop", "start", "end", "parts")
 
 # Not possible for HDR video.
-STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color", "match")
+STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color", "match", "edges")
 
 
 class Preview:
@@ -530,16 +530,38 @@ class App:
             picture = match.read(path)
         except match.MatchError as e:
             raise SettingsError(str(e)) from None
+
+        def find(preview: Preview):
+            pairs, time_ = pipeline.match_picture(info, settings, picture, position, lambda m: setattr(preview, "message", m), preview.cancel.is_set)
+            return [pairs], time_
+
+        return self._match(media, settings, find, more)
+
+    def match_trailer(self, media: str, path: str, settings: Settings, position: float) -> Preview:
+        """Match the colors to all scenes that a good video shares with this one. Its file is deleted afterwards."""
+        info, settings = self.find(media), edit.at(settings, position)
+
+        def find(preview: Preview):
+            try:
+                pairs, times = pipeline.match_video(info, settings, path, lambda m: setattr(preview, "message", m), preview.cancel.is_set)
+            finally:
+                shutil.rmtree(Path(path).parent, ignore_errors=True)
+            return [[p] for p in pairs], min(times, key=lambda t: abs(t - position))
+
+        return self._match(media, settings, find, more=False)
+
+    def _match(self, media: str, settings: Settings, find, more: bool) -> Preview:
         # What was compared before is of use only if the video still looks the same.
-        look = (media, settings.corners, settings.shape, settings.follow, settings.screen_color, settings.turn, settings.crop)
+        look = (media, settings.corners, settings.shape, settings.follow, settings.screen_color, settings.room_light, settings.turn, settings.crop)
         with self.lock:
             if "picture" in self.previews:
                 self.previews["picture"].cancel.set()
             preview = self.previews["picture"] = Preview(f"p{next(self.ids)}")
 
         def work(preview: Preview):
-            pairs, time_ = pipeline.match_picture(info, settings, picture, position, lambda m: setattr(preview, "message", m), preview.cancel.is_set)
-            known = [*self.pictures[1], pairs] if more and self.pictures[0] == look else [pairs]
+            scenes, time_ = find(preview)
+            preview.message = "Measuring the colors"
+            known = [*self.pictures[1], *scenes] if more and self.pictures[0] == look else scenes
             found = str(match.fit([p for each in known for p in each]))
             if preview.cancel.is_set():
                 raise Cancelled
@@ -802,6 +824,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._upload(query["name"], lambda path: app.match(
                 query["id"], path, Settings.parse(json.loads(query["settings"])), float(query["time"]), query.get("more") == "1").view(),
                 keep=False, limit=match.LARGEST_FILE))
+        if parts == ["api", "match", "trailer"]:
+            return self._json(self._upload(query["name"], lambda path: app.match_trailer(
+                query["id"], path, Settings.parse(json.loads(query["settings"])), float(query["time"])).view(), limit=match.LARGEST_VIDEO))
         if parts == ["api", "models", "add"]:
             return self._json(self._upload(query["name"], self._add_model, keep=False, limit=own_models.LARGEST))
         data = self._body()

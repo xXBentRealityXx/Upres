@@ -1,9 +1,11 @@
 """Gives video filmed off a screen its blacks and colors back.
 
 The darkest thing that a projector shows is not black, and the light of the room is added to that.
-So a veil of light lies over the whole picture. Besides, cameras misjudge what white is on a
-screen. Both hardly change during a recording. That is why they are measured over all of it: some
-scene is dark at each place, and the colors of many scenes together are close to neutral.
+So a veil of light lies over the whole picture. The picture lights up the room too, and the room
+the screen, so a part of the veil follows the brightness of each frame. Besides, cameras misjudge
+what white is on a screen. None of these rules change during a recording. That is why they are
+measured over all of it: some scene is dark at each place, bright scenes have dark spots, and the
+colors of many scenes together are close to neutral.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ _BLACK, _STEEPEST, _SOFT = 0.1, 2.0, 0.08   # how the darkest parts are treated
 _NOISE = 3 / 255                # steps of this size in dark areas are the recording's, not the film's
 _COLORLESS = 14 / 255           # below this, colors fade
 _DARK = 16 / 255, 8 / 255       # where that smoothing ends, above the veil, and how gradually
+_SHARES = np.arange(0, 0.0801, 0.004)       # of the average light, that may come back from the room
+_FAR, _PRIOR = 0.01, 0.002                  # what counts as no black at all, and how much it takes to believe in a share
 _ACROSS = 0.5                   # how much of the picture the light may vary over
 _pool = ThreadPoolExecutor(8)
 
@@ -37,18 +41,23 @@ def _places(width: int, height: int) -> np.ndarray:
 @dataclass(frozen=True)
 class Light:
     """What is wrong with a recording."""
-    veil: np.ndarray            # light that was added, for red, green and blue
+    veil: np.ndarray            # light that is always added, for red, green and blue
     spread: np.ndarray          # how that varies over the picture, as the factors of ``_places``
     gains: np.ndarray           # what makes white white, and bright
     gamma: float
     colorful: float
+    share: float = 0.0          # how much of the average light of a frame is added to it as well
+
+    def of(self, average: np.ndarray) -> np.ndarray:
+        """The whole veil of a frame, whose average light is ``average``."""
+        return self.veil + self.share * average
 
     def save(self) -> np.ndarray:
-        return np.concatenate([self.veil, self.spread, self.gains, [self.gamma, self.colorful]])
+        return np.concatenate([self.veil, self.spread, self.gains, [self.gamma, self.colorful, self.share]])
 
     @classmethod
     def load(cls, values: np.ndarray) -> "Light":
-        return cls(values[:3], values[3:9], values[9:12], float(values[12]), float(values[13]))
+        return cls(values[:3], values[3:9], values[9:12], *map(float, values[12:]))
 
 
 def measure(samples: list[np.ndarray]) -> Light | None:
@@ -81,7 +90,9 @@ def measure(samples: list[np.ndarray]) -> Light | None:
             break
         spread = fit / average
 
-    clear = np.maximum(light - veil * _shape(spread, *SIZE)[..., None], 0)
+    average = light.mean(axis=(1, 2))
+    share, veil = _follows(low, average, veil)
+    clear = np.maximum(light - (veil + share * average)[:, None, None] * _shape(spread, *SIZE)[..., None], 0)
     # Every picture counts the same, and what is hardly colored counts the most.
     bright = np.percentile((clear @ _LUMA).reshape(count, -1), 98, axis=1)[:, None, None, None]
     even, gains = clear / (bright + 1e-4), np.ones(3)
@@ -103,7 +114,34 @@ def measure(samples: list[np.ndarray]) -> Light | None:
     gamma = float(np.clip((np.log(0.42) / np.log(middle)) ** 0.3, 1.0, 1.05))
     shown = shown ** gamma
     colorful = 1 + float(np.clip((0.15 - (shown.max(axis=-1) - shown.min(axis=-1)).mean()) * 1.5, 0, 0.3))
-    return Light(veil, spread, gains * gain, gamma, colorful)
+    return Light(veil, spread, gains * gain, gamma, colorful, share)
+
+
+def _follows(low: np.ndarray, average: np.ndarray, veil: np.ndarray) -> tuple[float, np.ndarray]:
+    """How much the veil grows with the light of the picture, and what is left without any.
+
+    ``low`` is the darkest light in each picture. The veil is never above that, and in most pictures not far below.
+    """
+    if len(low) < 12:
+        return 0.0, veil
+    dark, bright = low @ _LUMA, average @ _LUMA
+    order = np.argsort(bright)
+    # Few films are bright for long, so stretches of brightness count, and not pictures.
+    weight = np.empty(len(low))
+    weight[order] = np.gradient(bright[order])
+    weight = np.clip(weight, 0, 3 * weight.mean()) + 0.3 * weight.mean()
+    weight /= weight.sum()
+    best = (np.inf, 0.0)
+    for share in _SHARES:
+        rest = dark - share * bright
+        base = np.sort(rest)
+        for level in base[:len(base) // 3]:
+            gap = rest - max(level, 0)
+            # Hardly any picture may be darker than its veil, and black is common in pictures but not in all of them.
+            left = float((weight * np.where(gap < 0, -8 * gap, np.minimum(gap, _FAR))).sum()) + _PRIOR * share
+            best = min(best, (left, share))
+    share = best[1]
+    return share, np.maximum(np.percentile(low - share * average, 10, axis=0), 0)
 
 
 def _shape(spread: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -145,14 +183,14 @@ def _curve(levels: np.ndarray) -> np.ndarray:
 
 
 class Restorer:
-    """Corrects frames. ``strength`` goes from 0 to 1."""
+    """Corrects frames. ``strength`` goes from 0 to 1, and ``more`` from -1 for leaving the veil to 1 for taking twice as much away."""
 
-    def __init__(self, light: Light | None, strength: float):
+    def __init__(self, light: Light | None, strength: float, more: float = 0.0):
         self.active = light is not None and strength > 0
         if not self.active:
             return
         self._light, self._strength = light, strength
-        self._veil = self._scale = None
+        self._places, self._share = None, strength * (1 + more)
         levels = np.linspace(0, _RANGE, 65536)
         self._taken = np.clip(levels - _curve(levels), 0, 2).astype(np.float32).reshape(1, -1)
         codes = np.linspace(0, 1, 65536) * _LARGEST
@@ -163,35 +201,34 @@ class Restorer:
         self._mix = (color * np.eye(3) + (1 - color) * np.repeat(_LUMA[None], 3, axis=0)).astype(np.float32)
 
     def _prepare(self, width: int, height: int):
-        light = self._light
-        shape = cv2.resize(_shape(light.spread, 64, 36).astype(np.float32), (width, height), interpolation=cv2.INTER_CUBIC)
-        levels = [cv2.max(cv2.pow(shape * float(v * self._strength), 1 / _GAMMA), 0.5 / 255) for v in light.veil]
-        self._veil = cv2.merge(levels)
-        self._scale = cv2.divide(65535 / _RANGE, self._veil)
+        shape = cv2.resize(_shape(self._light.spread, 64, 36).astype(np.float32), (width, height), interpolation=cv2.INTER_CUBIC)
+        self._places = cv2.merge([cv2.pow(shape, 1 / _GAMMA)] * 3)
 
     def __call__(self, frame: np.ndarray) -> np.ndarray:
         """16-bit RGB, from any RGB frame."""
         if not self.active:
             return frame
         height, width = frame.shape[:2]
-        if self._veil is None or self._veil.shape[:2] != (height, width):
+        if self._places is None or self._places.shape[:2] != (height, width):
             self._prepare(width, height)
+        small = cv2.multiply(cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA), 1.0, scale=1.0 / _peak(frame), dtype=cv2.CV_64F)
+        levels = (self._light.of((small ** _GAMMA).mean(axis=(0, 1))) * self._share) ** (1 / _GAMMA)
         smoother, out = _Smoother(frame, _NOISE), np.empty((height, width, 3), np.uint16)
 
         def restore(top: int):
             rows = slice(top, top + _ROWS)
-            out[rows] = self._restore(frame[rows], self._veil[rows], self._scale[rows], smoother, top)
+            out[rows] = self._restore(frame[rows], cv2.max(cv2.multiply(self._places[rows], (*levels, 0)), (0.5 / 255,) * 4), smoother, top)
 
         list(_pool.map(restore, range(0, height, _ROWS)))   # strips fit in the processor's cache
         return out
 
-    def _restore(self, frame: np.ndarray, veil: np.ndarray, scale: np.ndarray, smoother: _Smoother, top: int) -> np.ndarray:
+    def _restore(self, frame: np.ndarray, veil: np.ndarray, smoother: _Smoother, top: int) -> np.ndarray:
         seen = cv2.multiply(frame, 1.0, scale=1.0 / _peak(frame), dtype=cv2.CV_32F)
         # Recordings have flat patches in dark areas. They turn into slopes before they are made clearer.
         dark = cv2.multiply(cv2.subtract(cv2.add(veil, (sum(_DARK),) * 4), seen), (1 / _DARK[0],) * 4)
         dark = cv2.min(cv2.max(dark, 0), (1,) * 4)
         seen = cv2.add(seen, cv2.multiply(cv2.subtract(smoother(seen, top), seen), dark, scale=self._strength))
-        levels = cv2.multiply(seen, scale, dtype=cv2.CV_16U)
+        levels = cv2.divide(seen, veil, scale=65535 / _RANGE, dtype=cv2.CV_16U)
         clear = cv2.subtract(seen, cv2.multiply(cv2.LUT(levels, self._taken), veil))
         gains = self._light.gains ** (self._strength / _GAMMA)
         codes = cv2.multiply(clear, (*(float(g) * 65535 / _LARGEST for g in gains), 0), dtype=cv2.CV_16U)
@@ -201,3 +238,27 @@ class Restorer:
         color = cv2.min(cv2.multiply(grey, 1 / (65535 * _COLORLESS)), 1)
         color = 1 - (1 - color) * self._strength
         return cv2.blendLinear(result, cv2.merge([grey] * 3), color, 1 - color).astype(np.uint16)
+
+
+class Edges:
+    """Makes the edges of the picture brighter, or darker. The corners change by ``amount`` stops, from -1 to 1."""
+
+    def __init__(self, amount: float):
+        self._amount, self._gain = amount, None
+
+    def __call__(self, frame: np.ndarray) -> np.ndarray:
+        if not self._amount:
+            return frame
+        height, width = frame.shape[:2]
+        if self._gain is None or self._gain.shape[:2] != (height, width):
+            y, x = np.mgrid[-1:1:36j, -1:1:64j]
+            gain = 2 ** (self._amount * (x * x + y * y) / 2 / _GAMMA)
+            self._gain = cv2.merge([cv2.resize(gain.astype(np.float32), (width, height), interpolation=cv2.INTER_CUBIC)] * 3)
+        out = np.empty((height, width, 3), np.uint16)
+
+        def change(top: int):
+            rows = slice(top, top + _ROWS)
+            out[rows] = cv2.multiply(frame[rows], self._gain[rows], scale=65535 / _peak(frame), dtype=cv2.CV_16U)
+
+        list(_pool.map(change, range(0, height, _ROWS)))
+        return out

@@ -31,7 +31,7 @@ _HOLD = 6e-4             # how much it takes to change a hue
 _FEW = 0.003             # kinds of colors that cover less than this say less
 _LARGEST = 6.0           # the brightest light that the tables cover
 _ROWS = 90               # how much is corrected at once
-LARGEST_FILE = 100 << 20
+LARGEST_FILE, LARGEST_VIDEO = 100 << 20, 8 << 30
 ALIKE = 0.75             # see likeness
 FEWEST = 25              # details in common that prove that both show the same
 _pool = ThreadPoolExecutor(8)
@@ -186,6 +186,19 @@ def fit(pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> Match:
     return Match(mix, curve, np.clip(hues, -1, 1), bends, shade)
 
 
+def agreeing(scenes: list[tuple]) -> list[tuple]:
+    """Leaves out scenes whose colors do not follow the same rules as the rest, such as those that a trailer shows in other colors."""
+    scenes = list(scenes)
+    while len(scenes) > 3:
+        found = fit([tuple(part[::max(1, len(s[0]) // 2000)] for part in s) for s in scenes])
+        gaps = np.array([np.abs(np.clip(found.codes(s, where), 0, 1) - g).mean() for s, g, where in scenes])
+        worst = int(gaps.argmax())
+        if gaps[worst] < max(0.02, 2 * float(np.median(gaps))):
+            break
+        del scenes[worst]
+    return scenes
+
+
 def _grey(frame: np.ndarray, width: int) -> np.ndarray:
     small = cv2.resize(frame, (width, round(width * frame.shape[0] / frame.shape[1])), interpolation=cv2.INTER_AREA)
     if small.dtype != np.uint8:
@@ -196,11 +209,9 @@ def _grey(frame: np.ndarray, width: int) -> np.ndarray:
 class Finder:
     """Finds a good picture in frames of the video."""
 
-    WIDTH = 1280
-
-    def __init__(self, picture: np.ndarray):
-        self.picture = picture
-        self._grey = _grey(picture, self.WIDTH)
+    def __init__(self, picture: np.ndarray, width: int = 1280):
+        self.picture, self.width = picture, width
+        self._grey = _grey(picture, self.width)
         self._points, self._looks = self._details(self._grey)
 
     @staticmethod
@@ -208,8 +219,8 @@ class Finder:
         return cv2.SIFT_create(4000, contrastThreshold=0.01).detectAndCompute(grey, None)
 
     def place(self, frame: np.ndarray) -> tuple[int, np.ndarray | None]:
-        """How many details fit, and what moves the good picture onto the frame. Both are ``WIDTH`` wide."""
-        points, looks = self._details(_grey(frame, self.WIDTH))
+        """How many details fit, and what moves the good picture onto the frame. Both are ``width`` wide."""
+        points, looks = self._details(_grey(frame, self.width))
         if looks is None or self._looks is None or min(len(points), len(self._points)) < FEWEST:
             return 0, None
         pairs = cv2.BFMatcher().knnMatch(self._looks, looks, k=2)
@@ -230,7 +241,7 @@ class Finder:
 
     def pairs(self, frame: np.ndarray, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The colors of the frame and of the good picture at the same places, and the places."""
-        width = self.WIDTH
+        width = self.width
         height = round(width * frame.shape[0] / frame.shape[1])
         seen, good = (cv2.resize(f, (width, round(width * f.shape[0] / f.shape[1])), interpolation=cv2.INTER_AREA) for f in (frame, self.picture))
         moved = cv2.warpPerspective(good, matrix, (width, height), flags=cv2.INTER_LINEAR)
@@ -252,8 +263,8 @@ class Finder:
 class Matcher:
     """Corrects frames."""
 
-    def __init__(self, text: str):
-        self.active = bool(text)
+    def __init__(self, text: str, strength: float = 1.0):
+        self.active, self._strength = bool(text) and strength > 0, strength
         if not self.active:
             return
         self._match = match = Match.parse(text)
@@ -285,7 +296,7 @@ class Matcher:
     def _correct(self, frame: np.ndarray, shade: np.ndarray) -> np.ndarray:
         if frame.dtype == np.uint8:
             frame = frame.astype(np.uint16) * 257
-        light = cv2.transform(cv2.LUT(frame, self._light), self._mix)
+        seen, light = frame, cv2.transform(cv2.LUT(frame, self._light), self._mix)
         light = cv2.sqrt(cv2.max(cv2.multiply(light, cv2.merge([shade] * 3)), 0))
         levels = cv2.split(cv2.multiply(light, 1.0, scale=65535 / _LARGEST ** 0.5, dtype=cv2.CV_16U))
         red, green, blue = (cv2.LUT(level, table) for level, table in zip(levels, self._codes))
@@ -294,4 +305,5 @@ class Matcher:
                  cv2.subtract(cv2.min(red, green), blue), cv2.subtract(cv2.min(green, blue), red), cv2.subtract(cv2.min(red, blue), green)]
         hues = self._match.hues.astype(np.float32)
         added = cv2.add(cv2.transform(cv2.max(cv2.merge(parts[:3]), 0), hues[:3].T), cv2.transform(cv2.max(cv2.merge(parts[3:]), 0), hues[3:].T))
-        return cv2.multiply(cv2.add(base, added), 1.0, scale=65535, dtype=cv2.CV_16U)
+        out = cv2.multiply(cv2.add(base, added), 1.0, scale=65535, dtype=cv2.CV_16U)
+        return out if self._strength >= 1 else cv2.addWeighted(out, self._strength, seen, 1 - self._strength, 0)

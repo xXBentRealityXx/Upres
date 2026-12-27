@@ -148,8 +148,13 @@ good picture**. You can also paste the picture or drop it on the window. Upres l
 seconds before and after, compares both place by place, and uses what it learns for the whole
 video. Differences in size and black bars do not matter.
 
+- **Match a trailer** does this with many scenes at once. Choose a trailer or clip in good quality
+  that has scenes in common with your video. Upres searches the whole video for them, compares up
+  to 10, and leaves out scenes that the trailer shows in other colors. Titles, black bars and the
+  order of the scenes do not matter. This takes a few minutes for a long video.
 - **Add another** makes the match better for other scenes. Choose two or three with different
   colors and light.
+- **Strength of the match** goes back towards the colors you had if the result is too strong.
 - Do this after **Restore blacks and colors**, the corners and cropping. If you change those, match again.
 - Save a preset to use the match for other videos from the same camera and projector.
 
@@ -171,8 +176,9 @@ preset is a starting point.
 **Remove ghosting** takes away trails behind moving things, and double images where one frame
 shows through the next. They come from strong noise reduction in cameras and recorders, from
 conversions between frame rates, and from filming a screen. Upres estimates how much of the
-neighbouring frames is mixed in and subtracts it, so it shows only what was really there. Video
-without ghosting stays as it is. **Suggest settings** switches it on when it finds some.
+neighbouring frames is mixed in and subtracts it, so it shows only what was really there. For
+a film recorded off a screen, it also undoes how phones blend each frame with the one before to
+hide noise, and follows the exposure as the camera changes it. Video without ghosting stays as it is. **Suggest settings** switches it on when it finds some.
 
 A film that was filmed off a screen, or converted to 30, 50 or 60 frames per second by blending,
 is mixed in a fixed rhythm. Upres finds that rhythm from about a second of video and follows it
@@ -220,7 +226,13 @@ screen, and you drag any corner that is off. A magnifier helps with precision.
   a recording because a projector never shows real black, and the light of the room comes on top.
   Cameras also misjudge the color of the screen. Upres measures both at 60 moments from all over
   the video, so that every scene gets the same correction. That works best if the video has some
-  different scenes. For what is left, use **Match a good picture** under **Color**.
+  different scenes. A bright scene also lights up the room, and with it the screen. So more is taken
+  away from bright frames than from dark ones, by a rule measured from the same moments. For what
+  is left, use **Match a good picture** or **Match a trailer** under **Color**.
+- **Room light to remove** adjusts that by eye. Choose more if blacks still look grey, and less if
+  dark areas lose detail.
+- **Edges** makes the edges brighter if the middle of the picture is brighter than the rest, as
+  most projectors do.
 - **Reduce flicker and bands** evens out light that changes quickly. Bands that stand still or
   crawl slowly stay, because they cannot be told apart from the picture.
 - **Reduce room echo**, under **Sound**, makes voices sound closer. Leave it off for sound
@@ -277,6 +289,7 @@ cd $env:LOCALAPPDATA\Programs\Upres
 .\upres-cli run tape.avi --blacks 0.8 --reds 0.6 --size 1080p         fix faded color
 .\upres-cli run film.mp4 --corners auto --screen-color 1 --banding 0.6 --ghosting --echo 0.3 --auto     filmed off a screen
 .\upres-cli run film.mp4 --match frame.png@1:23        colors from a good picture of that moment
+.\upres-cli run film.mp4 --match-trailer trailer.mp4     colors from all scenes they share
 .\upres-cli run reel.mov --dust 0.6 --scratches 0.5 --size 1080p      old film
 .\upres-cli run camera.mp4 --ghosting --size 1080p         trails and double images
 .\upres-cli run film.mkv --keep 0:10-1:25 --keep 3:00-4:10 --crop auto
@@ -304,6 +317,8 @@ minutes, which are joined at the end without encoding them again.
 - `motion.py`, `stabilize.py`, `faces.py`, `audio.py`: the features of those names
 - `screen.py`: finds, flattens and follows a filmed screen, and evens out flicker
 - `match.py`: matches the colors to a good picture
+- `trailer.py`: finds the scenes that a trailer shares with a video
+- `smear.py`: undoes how phones blend each frame with the one before
 - `screenlight.py`: gives a filmed screen its blacks and colors back
 - `rhythm.py`: finds out how a film was mixed when it was filmed or converted
 - `engine.py`: device selection, tiling, recovery when video memory runs out

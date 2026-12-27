@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from . import rhythm
+from . import rhythm, smear
 from .color import is_cut, layout
 from .temporal import _peak, _to_integer
 
@@ -224,6 +224,9 @@ class Ghosting:
         self.active = on
         self._finder = rhythm.Finder(fps)
         self._rhythm: rhythm.Rhythm | None = None
+        self._smear: smear.Smear | None = None
+        self._came: collections.deque = collections.deque()                 # the waiting frames as they came, each with the one before
+        self._last: np.ndarray | None = None
         self._pushed = self._learned = self._stepped = 0
         self._past: collections.deque = collections.deque(maxlen=_NEAR)
         self._full: dict[int, tuple[bool, np.ndarray]] = {}                 # frames in the form they are added up in
@@ -235,7 +238,9 @@ class Ghosting:
     def push(self, frame: np.ndarray) -> list[np.ndarray]:
         if not self.active:
             return [frame]
-        self._waiting.append(self._pool.submit(self._see, frame))
+        self._came.append((frame, self._last))
+        self._waiting.append(self._pool.submit(self._see, frame, self._last, self._smear))
+        self._last = frame
         self._pushed += 1
         # At the start, gather enough to find a rhythm for the first frames too, if they are not huge.
         enough = min(rhythm.SPAN, int(1e9 / frame.nbytes)) if self._finder.active and not self._stepped else 0
@@ -250,14 +255,14 @@ class Ghosting:
         if self._pool:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
-    def _see(self, frame: np.ndarray) -> _Seen:
-        seen = _Seen(frame)
-        if self._finder.active:
-            seen.small = self._finder.small(seen.light)
+    def _see(self, frame: np.ndarray, before: np.ndarray | None, smeared: smear.Smear | None) -> _Seen:
+        small = self._finder.small(_light(frame)) if self._finder.active else None
+        seen = _Seen(smeared.undo(frame, before) if smeared and before is not None else frame)
+        seen.small = small
         return seen
 
     def _step(self) -> np.ndarray:
-        number, now = self._stepped, self._waiting.popleft().result()
+        number, now, came = self._stepped, self._waiting.popleft().result(), self._came.popleft()
         self._stepped += 1
         if self._finder.active:
             while self._learned < self._pushed:
@@ -265,6 +270,10 @@ class Ghosting:
                 self._learned += 1
             if number % 5 == 0:
                 self._rhythm = self._finder.look()
+                if self._smear != self._finder.smear:
+                    self._smear = self._finder.smear
+                    self._waiting = collections.deque(self._pool.submit(self._see, *pair, self._smear) for pair in self._came)
+                    now, self._full = self._see(*came, self._smear), {}
         out = self._from_rhythm(number, now) if self._rhythm else None
         if out is None:
             out = self._alone(now)

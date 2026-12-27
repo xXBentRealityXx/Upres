@@ -26,7 +26,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, stabilize, unfinished
+from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, stabilize, trailer, unfinished
 from .analyze import detect_interlacing
 from .color import ColorGrade, is_cut, layout
 from .temporal import FlickerReducer, Grain, TemporalDenoiser, blend, resize, sharpen
@@ -87,6 +87,9 @@ class Settings:
     follow: bool = True          # keep the filmed screen still when the camera moves
     banding: float = 0.0         # evens out flicker and rolling bands
     screen_color: float = 0.0    # takes away the light around a filmed screen, and its tint
+    room_light: float = 0.0      # -1 to 1, how much more or less of that light to take away than was measured
+    edges: float = 0.0           # -1 to 1, brighter or darker edges, in stops
+    match_strength: float = 1.0
     match: str = ""              # colors measured from a good picture, see match.Match
     codec: str = "h265"
     quality: str = "high"
@@ -124,10 +127,10 @@ class Settings:
                 raise SettingsError(f"{key} must be one of: {', '.join(map(str, sorted(allowed)))}")
         for key in ("ai_denoise", "original", "deblock", "dust", "scratches", "denoise", "flicker", "sharpen", "grain",
                     "auto_color", "blacks", "reds", "faces", "stabilize", "hiss", "level",
-                    "echo", "banding", "screen_color"):
+                    "echo", "banding", "screen_color", "match_strength"):
             if not 0 <= getattr(result, key) <= 1:
                 raise SettingsError(f"{key} must be between 0 and 1")
-        for key in ("brightness", "contrast", "saturation", "warmth"):
+        for key in ("brightness", "contrast", "saturation", "warmth", "room_light", "edges"):
             if not -1 <= getattr(result, key) <= 1:
                 raise SettingsError(f"{key} must be between -1 and 1")
         if result.match:
@@ -252,7 +255,9 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
         raise SettingsError("Color correction only works on standard video. This video is HDR.")
     if settings.banding > 0 and info.hdr:
         raise SettingsError("Removing flicker and bands only works on standard video. This video is HDR.")
-    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 or settings.match else 8
+    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 or settings.match or settings.edges else 8
+    if settings.edges and info.hdr:
+        raise SettingsError("Brighter or darker edges only work on standard video. This video is HDR.")
     if settings.match and info.hdr:
         raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
     if settings.screen_color > 0 and info.hdr:
@@ -376,15 +381,21 @@ _MATCH_AROUND = 4.0         # seconds before and after, where a good picture is 
 
 
 def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarray, time_: float,
-                  message: Callable[[str], None] = lambda _m: None, halted: Callable[[], bool] = lambda: False) -> tuple[list[tuple], float]:
-    """Find a good picture in the video near ``time_``. Returns colors to compare, for ``match.fit``, and the time of that frame."""
+                  message: Callable[[str], None] = lambda _m: None, halted: Callable[[], bool] = lambda: False,
+                  reach: float = _MATCH_AROUND, quick: bool = False) -> tuple[list[tuple], float]:
+    """Find a good picture in the video near ``time_``. Returns colors to compare, for ``match.fit``, and the time of that frame.
+
+    With ``quick``, small copies of the frames have to do for finding the best one.
+    """
     if info.hdr:
         raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
     shown = ffmpeg.framed(info, settings.turn, settings.crop)
     plan = make_plan(shown, dataclasses.replace(settings, match=""))
     fps, finder = float(plan.fps), match.Finder(picture)
+    seeker, tries, enough = (match.Finder(picture, 640), 1, match.FEWEST // 2) if quick else (finder, 2, match.FEWEST)
     marks, view = screen.Marks.parse(settings.corners) if settings.corners else None, screen.flat_info(shown, settings.corners, settings.shape)
-    around = round(_MATCH_AROUND * fps)
+    size = (640, max(2, round(640 * view.height / view.width))) if quick else (view.width, view.height)
+    around = round(reach * fps)
 
     def frames(first: int, last: int, step: int):
         """Frames by their number in the video."""
@@ -395,7 +406,7 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
                 if halted():
                     raise Cancelled
                 if (number - first) % step == 0:
-                    yield number, screen.flatten(frame, screen.spot(frame, marks, settings.follow), (view.width, view.height)) if marks else frame
+                    yield number, screen.flatten(frame, screen.spot(frame, marks, settings.follow), size) if marks else frame
         finally:
             decoder.close()
 
@@ -404,7 +415,7 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
         coming = frames(first, last, step)
         with ThreadPoolExecutor(4) as pool:
             while group := list(itertools.islice(coming, 8)):
-                for (number, _frame), (count, matrix) in zip(group, pool.map(lambda f: finder.place(f[1]), group)):
+                for (number, _frame), (count, matrix) in zip(group, pool.map(lambda f: seeker.place(f[1]), group)):
                     yield count, number, matrix
 
     message("Looking for this moment")
@@ -412,31 +423,84 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
     for count, number, _matrix in fits(middle - around, middle + around, step):
         message(f"Looking for this moment, {min(99, max(0, 100 * (number - middle + around) // (2 * around)))}%")
         found.append((count, number))
+    if quick and max(found, default=(0, 0))[0] < enough:
+        raise SettingsError("This picture was not found here.")
     # Things that move are sharp in few frames, so look at all of them around the best places.
     message("Looking more closely")
     close = {}
-    for _count, near in sorted(found, reverse=True)[:3]:
+    for _count, near in sorted(found, reverse=True)[:tries + 1]:
         close |= {number: (count, number, matrix) for count, number, matrix in fits(near - step, near + step, 1)}
-    best = sorted((c for c in close.values() if c[2] is not None), key=lambda c: -c[0])[:2]
-    if not best or best[0][0] < match.FEWEST:
+    best = sorted((c for c in close.values() if c[2] is not None), key=lambda c: -c[0])[:tries]
+    if not best or best[0][0] < enough:
         raise SettingsError("This picture was not found here. Go to the same moment in the video first. "
                             "If you are there already, try a picture that shows more detail.")
     # Compare the frame as it is just before its colors are adjusted. The camera often mixes frames, so its neighbours may fit better.
-    plain = dataclasses.replace(settings, model="none", size="1x", ai_denoise=0.0, faces=0.0, sharpen=0.0, grain=0.0, hdr="off", match="",
+    plain = dataclasses.replace(settings, model="none", size="1x", ai_denoise=0.0, faces=0.0, sharpen=0.0, grain=0.0, hdr="off", match="", edges=0.0,
                                 auto_color=0.0, blacks=0.0, reds=0.0, brightness=0.0, contrast=0.0, saturation=0.0, warmth=0.0)
     results = []
     for count, number, matrix in best:
         if halted():
             raise Cancelled
         _before, frame = preview_frame(info, (number + 0.5) / fps, plain, message)
+        fitting, exact = finder.place(frame)
+        if quick:
+            if fitting < match.FEWEST:
+                continue
+            resized = np.diag([finder.width / seeker.width] * 2 + [1.0])
+            matrix = resized @ matrix @ np.linalg.inv(resized)
         # Repaired frames may show fewer details, but these are where they were.
-        for place in (matrix, finder.place(frame)[1]):
+        for place in (matrix, exact):
             if place is not None and len((pairs := finder.pairs(frame, place))[0]) > 200:
                 results.append((match.likeness(*pairs[:2]), number, pairs))
     likeness, number, pairs = max(results, key=lambda r: r[0], default=(0.0, 0, None))
     if likeness < match.ALIKE:
         raise SettingsError("This picture shows too little of the same scene. Try another one.")
     return [pairs], (number + 0.5) / fps
+
+
+def match_video(info: ffmpeg.VideoInfo, settings: Settings, path: str, message: Callable[[str], None] = lambda _m: None,
+                halted: Callable[[], bool] = lambda: False) -> tuple[list[tuple], list[float]]:
+    """Find the scenes that a good video, such as a trailer, shares with this one. Returns the same as ``match_picture``, for each scene."""
+    if info.hdr:
+        raise SettingsError("Matching a trailer only works on standard video. This video is HDR.")
+    good = ffmpeg.probe(path)
+    if good.hdr:
+        raise SettingsError("This trailer is HDR. Use one in standard color, as its colors can be compared.")
+
+    def share(text: str):
+        def tell(done: float):
+            if halted():
+                raise Cancelled
+            message(f"{text}, {min(99, int(100 * done))}%")
+        return tell
+
+    message("Reading the trailer")
+    good = trailer.without_bars(good)
+    shots = trailer.shots(good, share("Reading the trailer"))
+    shown = ffmpeg.framed(info, settings.turn, settings.crop)
+    places = trailer.candidates(shown, shots, good, settings.corners, settings.follow, settings.shape, share("Searching the whole video"))
+    found: list[tuple[float, float, tuple]] = []
+    for number, shot in enumerate(places[:trailer.TRIES]):
+        if len(found) == trailer.SCENES:
+            break
+        if any(abs(shot.time - time_) < 0.01 or abs(shot.place - place) < 3 for time_, place, _pairs in found):
+            continue        # known already
+        text = f"Comparing scenes, {len(found)} found" + (f", {round(100 * number / min(len(places), trailer.TRIES))}%" if number else "")
+        message(text)
+        picture = trailer.picture(good, shot.time)
+        if picture is None:
+            continue
+        try:
+            pairs, place = match_picture(info, settings, picture, shot.place, lambda _m, text=text: message(text), halted, reach=1.6, quick=True)
+        except SettingsError:
+            continue
+        found.append((shot.time, place, pairs[0]))
+    if not found:
+        raise SettingsError("No scene of this trailer was found in the video. Try another trailer or a clip, or match a single picture.")
+    kept = {id(p) for p in match.agreeing([pairs for _time, _place, pairs in found])}
+    found = [f for f in found if id(f[2]) in kept]
+    # A few thousand places say as much as all of them.
+    return [tuple(part[::max(1, len(pairs[0]) // 3000)] for part in pairs) for _time, _place, pairs in found], [place for _time, place, _pairs in found]
 
 
 # --- Whole videos ---------------------------------------------------------------
@@ -723,7 +787,8 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
         light = keep("light", lambda: _measure_light(info, settings, message, halted),
                      lambda data: screenlight.Light.load(data["light"]) if data["light"].size else None,
                      lambda made: {"light": made.save() if made else np.zeros(0)})
-    relight, matched = screenlight.Restorer(light, settings.screen_color), match.Matcher(settings.match)
+    relight = screenlight.Restorer(light, settings.screen_color, settings.room_light)
+    matched, edges = match.Matcher(settings.match, settings.match_strength), screenlight.Edges(settings.edges)
     width, height = plan.canvas
     limit = (4096, 2048) if compare == "h264" else (3840, 2160)
     if compare and (width > limit[0] or height > limit[1]):  # hardware H.264 decoders stop at 4096 px
@@ -817,7 +882,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 # Animation repeats frames a lot. Repeats skip both this step and the network.
                 repeated = previous is not None and np.array_equal(frame, previous)
                 if not repeated:
-                    previous, output = frame, grade(matched(relight(frame)))
+                    previous, output = frame, grade(edges(matched(relight(frame))))
                 runner.put(graded, (output, repeated))
             runner.put(graded, _END)
 
@@ -1043,9 +1108,10 @@ def preview_frame(info: ffmpeg.VideoInfo, time_: float, settings: Settings,
     around = cleaned[max(0, index - stream.context):index + stream.context + 1] if stream else [cleaned[index]]
     position = min(index, stream.context) if stream else 0
     if settings.screen_color > 0:
-        relight = screenlight.Restorer(_measure_light(info, settings, progress or (lambda _m: None), lambda: False), settings.screen_color)
+        relight = screenlight.Restorer(_measure_light(info, settings, progress or (lambda _m: None), lambda: False), settings.screen_color, settings.room_light)
         around = [relight(f) for f in around]
-    around = [match.Matcher(settings.match)(f) for f in around] if settings.match else around
+    matched, edges = match.Matcher(settings.match, settings.match_strength), screenlight.Edges(settings.edges)
+    around = [edges(matched(f)) for f in around]
     grade = _color_grade(settings)
     if len(around) > 1:
         measured = grade(around[position])   # settle on this frame's correction first

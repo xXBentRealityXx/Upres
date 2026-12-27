@@ -152,6 +152,8 @@
           </select></label>
         <label class="check"><input type="checkbox" name="follow"> Follow the screen if the camera moves</label>
         <div data-slider="screen_color" data-label="Restore blacks and colors"></div>
+        <div data-slider="room_light" data-label="Room light to remove" data-both data-low="Less" data-high="More"></div>
+        <div data-slider="edges" data-label="Edges" data-both data-low="Darker" data-high="Brighter"></div>
         <div data-slider="banding" data-label="Reduce flicker and bands"></div>
       </div>
     </fieldset>
@@ -245,12 +247,15 @@
       <p id="color-note" class="note" hidden>These controls work on standard video only. This one is HDR.</p>
       <div class="group wrap">
         <button type="button" class="quiet" id="match-add" title="Measures the right colors from a screenshot of the same moment, and uses them for the whole video">Match a good picture</button>
+        <button type="button" class="quiet" id="match-trailer" title="Finds the scenes that a trailer or clip in good quality shares with this video, and measures the right colors from all of them">Match a trailer</button>
         <button type="button" class="quiet" id="match-more" hidden>Add another</button>
         <button type="button" class="quiet" id="match-remove" hidden>Remove match</button>
       </div>
       <p id="match-note" class="note"></p>
       <input type="hidden" name="match">
       <input type="file" id="match-file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+      <input type="file" id="trailer-file" accept="video/*,.mkv,.ts,.m2ts" hidden>
+      <div data-slider="match_strength" data-label="Strength of the match" hidden></div>
       <div data-slider="auto_color" data-label="Auto correct"></div>
       <div data-slider="blacks" data-label="Deepen blacks"></div>
       <div data-slider="reds" data-label="Restore reds"></div>

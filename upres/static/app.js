@@ -62,10 +62,10 @@ for (const box of document.querySelectorAll("[data-slider]")) {
     (low ? `<span class="ends"><span>${low}</span><span>${high}</span></span>` : "");
 }
 
-const matching = { pictures: 0, more: false };   // how many good pictures were matched, and whether the next one adds to them
-const colorNames = [...document.querySelectorAll("#color [data-slider]")].map((box) => box.dataset.slider);
+const matching = { pictures: 0, more: false, trailer: false };   // how many good pictures were matched, and whether the next one adds to them
+const colorNames = [...document.querySelectorAll("#color [data-slider]")].map((box) => box.dataset.slider).filter((name) => name !== "match_strength");
 
-const standardOnly = [...colorNames, "faces", "banding", "screen_color", "match"]; // not available for HDR video
+const standardOnly = [...colorNames, "faces", "banding", "screen_color", "match", "edges"]; // not available for HDR video
 
 /** What the controls say, whether or not it applies to the open video. */
 function formValues() {
@@ -92,7 +92,7 @@ function fitting(values) {
     out.hdr = "off";
   }
   if (out.match) out.auto_color = 0;   // measured from a good picture, there is nothing to guess
-  if (!filmed) Object.assign(out, { banding: 0, screen_color: 0, shape: "auto", follow: true });
+  if (!filmed) Object.assign(out, { banding: 0, screen_color: 0, room_light: 0, edges: 0, shape: "auto", follow: true });
   else if (out.follow) out.stabilize = 0;
   return out;
 }
@@ -206,17 +206,19 @@ function refreshSettings() {
   $("screen-toggle").textContent = filmed ? "Remove" : "Set up";
   $("screen-body").hidden = !filmed;
   $("corners-edit").textContent = cornering ? "Done" : "Adjust corners";
-  form.elements.banding.disabled = form.elements.screen_color.disabled = Boolean(media?.hdr);
+  form.elements.banding.disabled = form.elements.screen_color.disabled = form.elements.edges.disabled = Boolean(media?.hdr);
+  form.elements.room_light.disabled = Boolean(media?.hdr) || !settings.screen_color;
   form.elements.stabilize.disabled = Boolean(filmed && settings.follow);
 
   $("color").disabled = Boolean(media?.hdr);
   $("color-note").hidden = !media?.hdr;
   const matched = Boolean(form.elements.match.value);
-  $("match-add").disabled = $("match-more").disabled = !media;
+  $("match-add").disabled = $("match-more").disabled = $("match-trailer").disabled = !media;
   $("match-add").textContent = matched ? "Match again" : "Match a good picture";
   $("match-more").hidden = !matched || !matching.pictures;
-  $("match-remove").hidden = !matched;
-  $("match-note").textContent = !matched ? "Go to a moment you have a good screenshot of, then choose or paste it."
+  $("match-remove").hidden = slider("match_strength").hidden = !matched;
+  $("match-note").textContent = !matched ? "Go to a moment you have a good screenshot of, then choose or paste it. Or choose a trailer or clip, and its scenes are found by themselves."
+    : matching.trailer ? `Colors measured from ${matching.pictures === 1 ? "one scene" : matching.pictures + " scenes"} of the trailer.`
     : matching.pictures > 1 ? `Colors measured from ${matching.pictures} good pictures.` : "Colors measured from a good picture. Two or three from different scenes work even better.";
   form.elements.auto_color.disabled = matched;
 
@@ -316,7 +318,7 @@ form.addEventListener("change", (e) => {
 
 $("color-reset").onclick = () => {
   matching.pictures = 0;
-  writeSettings({ ...Object.fromEntries(colorNames.map((name) => [name, 0])), match: "" });
+  writeSettings({ ...Object.fromEntries(colorNames.map((name) => [name, 0])), match: "", match_strength: 1 });
   saveSettings();
   autoPreview();
 };
@@ -464,18 +466,18 @@ async function upload(file) {
 
 const isPicture = (file) => file.type.startsWith("image/");
 
-async function matchPicture(file, more) {
+async function matchPicture(file, more, trailer = false) {
   if (!media) throw new Error("Open the video first, and go to the moment that the picture shows.");
-  if (media.hdr) throw new Error("Matching a good picture works on standard video only. This one is HDR.");
+  if (media.hdr) throw new Error("Matching works on standard video only. This one is HDR.");
   const current = media, request = {};
   cancelPreview();
   notify("");
   stopPlacing();
   preview = request;
-  busy("Looking for this moment");
+  busy(trailer ? "Reading the trailer" : "Looking for this moment");
   try {
     const about = new URLSearchParams({ id: media.id, time: position(), settings: JSON.stringify(readSettings()), more: more ? 1 : 0 });
-    let state = await send(file, "match", about);
+    let state = await send(file, trailer ? "match/trailer" : "match", about);
     while (state.state === "running") {
       busy(state.message);
       await new Promise((r) => setTimeout(r, 200));
@@ -486,6 +488,7 @@ async function matchPicture(file, more) {
     if (state.state === "failed") throw new Error(state.error);
     if (state.state !== "done") return;
     matching.pictures = state.found.pictures;
+    matching.trailer = trailer || (more && matching.trailer);
     writeSettings({ match: state.found.match });
     saveSettings();
     $("time").value = state.found.time;
@@ -497,9 +500,15 @@ async function matchPicture(file, more) {
 }
 $("match-add").onclick = () => { matching.more = false; $("match-file").click(); };
 $("match-more").onclick = () => { matching.more = true; $("match-file").click(); };
+$("match-trailer").onclick = () => $("trailer-file").click();
+$("trailer-file").onchange = attempt(async () => {
+  const [file] = $("trailer-file").files;
+  $("trailer-file").value = "";
+  if (file) await matchPicture(file, false, true);
+});
 $("match-remove").onclick = () => {
   matching.pictures = 0;
-  writeSettings({ match: "" });
+  writeSettings({ match: "", match_strength: 1 });
   saveSettings();
   autoPreview();
 };
@@ -1733,7 +1742,7 @@ form.onsubmit = attempt(async (e) => {
     for (const [path, screen] of Object.entries(batch.screens)) corners[path] = cornerText(screen);
     [job] = await api("jobs/batch", {
       paths: batch.videos.map((v) => v.path), folder: folder === defaultFolder ? "" : folder,
-      settings: { ...common, ...(hasScreens() ? {} : { banding: 0, screen_color: 0, shape: "auto", follow: true }) },
+      settings: { ...common, ...(hasScreens() ? {} : { banding: 0, screen_color: 0, room_light: 0, edges: 0, shape: "auto", follow: true }) },
       corners, filmed: hasScreens(), suggest: $("batch-suggest").checked, edits: changes, join: $("batch-join").checked,
     });
     batch = null;

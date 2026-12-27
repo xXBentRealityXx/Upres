@@ -252,3 +252,32 @@ def test_exports_and_previews_get_the_same_colors(save, tmp_path, decode):
     after = preview_frame(info, 28 / 30, settings)[1]
     assert np.abs(after / (257 if after.dtype != np.uint8 else 1) - out[13]).mean() < 4
     assert analyze(info, settings.corners)["settings"]["screen_color"] == 1 and "screen_color" not in analyze(info)["settings"]
+
+
+def test_bright_scenes_light_the_room():
+    truth = [p * (1, 0.55, 0.25)[i % 3] for i, p in enumerate(scenes(36))]
+    average = lambda p: (p ** 2.2).mean(axis=(0, 1))  # noqa: E731
+    seen = [lit(p, veil=0.01 + 0.05 * average(p), tint=(1, 1, 1)) for p in truth]
+    light = screenlight.measure(seen)
+    assert 0.03 < light.share < 0.075 and screenlight.Light.load(light.save()).share == light.share
+    steady = screenlight.measure([lit(p, veil=(0.01,) * 3, tint=(1, 1, 1)) for p in truth])
+    assert steady.share < 0.02
+    blacks = lambda light: np.mean([(screenlight.Restorer(light, 1)(f) / 257)[p.max(axis=2) == 0].mean() for f, p in zip(seen[::3], truth[::3])])  # noqa: E731
+    assert blacks(light) < 0.6 * blacks(dataclasses.replace(light, share=0.0))
+
+
+def test_fine_tuning_of_the_light():
+    light = screenlight.Light(np.full(3, 0.02), np.eye(6)[0], np.ones(3), 1.0, 1.0)
+    frame = np.full((180, 320, 3), 60, np.uint8)
+    less, usual, more, off = (screenlight.Restorer(light, 1, m)(frame).mean() for m in (-0.5, 0, 0.5, -1))
+    assert more < usual < less < off
+    for frame in (frame, np.full((180, 320, 3), 60 * 257, np.uint16)):
+        out = screenlight.Edges(1.0)(frame) / 257
+        assert out.shape == frame.shape and abs(out[90, 160].mean() - 60) < 1 and abs(out[0, 0].mean() / 60 - 2 ** (1 / 2.2)) < 0.03
+        assert screenlight.Edges(0.0)(frame) is frame and (screenlight.Edges(-1.0)(frame) / 257)[0, 0].mean() < 50
+
+
+@pytest.mark.parametrize("bad", [{"room_light": 1.5}, {"edges": -2}, {"match_strength": -0.1}])
+def test_bad_fine_tuning(bad):
+    with pytest.raises(SettingsError):
+        Settings.parse(bad)

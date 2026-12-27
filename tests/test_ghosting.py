@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from upres import analyze, ffmpeg, ghosting, pipeline, rhythm
+from upres import analyze, ffmpeg, ghosting, pipeline, rhythm, smear
 from upres.pipeline import Settings, process
 
 
@@ -205,3 +205,42 @@ def test_ordinary_video_has_no_rhythm(fps):
         for number, frame in enumerate(noisy(scene(45, speed, 3, (160, 284)))):
             finder.push(number, finder.small(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255))
             assert number % 5 or finder.look() is None
+
+
+def blended(frames, strength=0.45, limit=25):
+    """As phones do it: where little changes, part of the finished frame before stays."""
+    out = [frames[0].astype(np.float32)]
+    for frame in frames[1:]:
+        gap = cv2.GaussianBlur(np.abs((frame - out[-1]) @ np.float32([0.299, 0.587, 0.114])), (0, 0), 2.7)
+        kept = (strength * np.exp(-(gap / limit) ** 2))[..., None]
+        out.append(frame * (1 - kept) + out[-1] * kept)
+    return [np.uint8(f + 0.5) for f in out]
+
+
+def learned(frames):
+    finder = rhythm.Finder(30)
+    for i, frame in enumerate(frames):
+        finder.push(i, finder.small(ghosting._light(frame)))
+        if i % 5 == 4:
+            finder.look()
+    return finder
+
+
+def test_the_blending_of_the_camera_is_found_and_undone():
+    films = [cv2.resize(f * 0.35 + 0.25, (568, 320)) for f in quick_shots(60)]        # little contrast, where phones blend the most
+    plain = noisy(filmed(films)[0])
+    seen = blended([f.astype(np.float32) for f in plain])
+    found = learned(seen).smear
+    assert found                    # rather too little than too much, as noise hides the rest
+    assert learned(plain).smear is None
+    undone = [seen[0]] + [smear.Smear(0.45, 25 / 255).undo(now, before) for before, now in zip(seen, seen[1:])]
+    gap = lambda a: np.mean([np.abs(x.astype(float) - y).mean() for x, y in zip(a[5:], plain[5:])])  # noqa: E731
+    assert undone[1].dtype == np.uint8 and gap(undone) < 0.6 * gap(seen)
+
+
+def test_the_exposure_may_change():
+    films = quick_shots()
+    long, short = (filmed(films, rhythm.Rhythm(True, 0.7992, 0.37, exposure, 0.5))[0] for exposure in (0.9, 0.4))
+    finder = learned(noisy(long[:40] + short[40:58]))
+    near = finder.check(finder._found, 50)[0]
+    assert finder._found.exposure > 0.75 and abs(near.exposure - 0.4) < 0.2

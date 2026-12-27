@@ -157,3 +157,82 @@ def test_on_the_command_line(film, tmp_path, capsys):
     assert "found that picture at 0." in capsys.readouterr().out
     assert cli.main([*common, "--match", "good.png"]) == 1
     assert cli.main([*common, "--match", f"{tmp_path / 'none.png'}@1"]) == 1
+
+
+# --- trailers ---
+
+def encoded(path, frames, fps, *extra):
+    height, width = frames[0].shape[:2]
+    subprocess.run([ffmpeg.tool("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+                    "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", "-vf", "scale=out_color_matrix=bt709", "-colorspace", "bt709", *extra, str(path)],
+                   input=b"".join(map(bytes, frames)), check=True)
+    return ffmpeg.probe(str(path))
+
+
+@pytest.fixture(scope="module")
+def movie(tmp_path_factory):
+    """Eight scenes of 5 seconds, and a trailer with four of them in another order, black bars, a title, a scene from elsewhere
+    and one scene in wrong colors."""
+    folder = tmp_path_factory.mktemp("trailer")
+    scenes = [scene(s, 640, 360) for s in range(20, 28)]
+    long = encoded(folder / "long.mp4", [np.roll(spoil(s), i, axis=1) for s in scenes for i in range(40)], 8, "-g", "8")
+    title = np.zeros((480, 640, 3), np.uint8)
+    cv2.putText(title, "THIS SUMMER", (120, 250), 0, 2, (230, 230, 230), 5)
+    frames = []
+    for seed, first in ((6, 10), (1, 8), (None, 0), (4, 16), (99, 0), (3, 12), (5, 20)):
+        shot = scenes[seed] if seed in range(8) else scene(77, 640, 360)
+        shot = shot[..., ::-1] if seed == 5 else shot
+        frames += [title if seed is None else cv2.copyMakeBorder(np.roll(shot, first + i, axis=1), 60, 60, 0, 0, cv2.BORDER_CONSTANT) for i in range(8)]
+    encoded(folder / "trailer.mp4", frames, 8)
+    return long, folder / "trailer.mp4", scenes
+
+
+def test_a_trailer_is_matched(movie):
+    long, path, scenes = movie
+    said = []
+    pairs, times = pipeline.match_video(long, Settings.parse(FAST), str(path), said.append)
+    assert sorted(int(t // 5) for t in times) == [1, 3, 4, 6]                # not the wrong colors, nor the scene from elsewhere
+    assert all(5 / 8 < t % 5 < 4 for t in times) and any("Searching the whole video" in s for s in said)
+    learned = match.fit(pairs)
+    for unseen in (scenes[0], scenes[2], scenes[7]):
+        before, good = small(spoil(unseen)), small(unseen)
+        assert error(learned.codes(before, PLACES), good) < 0.3 * error(before, good)
+
+
+def test_a_wrong_trailer(movie, tmp_path):
+    long, _path, _scenes = movie
+    encoded(tmp_path / "other.mp4", [np.roll(scene(s, 640, 360), i, axis=1) for s in (50, 51) for i in range(8)], 8)
+    with pytest.raises(SettingsError, match="No scene of this trailer"):
+        pipeline.match_video(long, Settings.parse(FAST), str(tmp_path / "other.mp4"))
+    (tmp_path / "text.mp4").write_text("nothing")
+    with pytest.raises(ffmpeg.FFmpegError):
+        pipeline.match_video(long, Settings.parse(FAST), str(tmp_path / "text.mp4"))
+
+
+def test_a_trailer_in_the_window(call, movie):  # noqa: F811
+    long, path, _scenes = movie
+    media = call("/api/open", {"path": long.path})[1]
+    about = urllib.parse.urlencode({"name": "trailer.mp4", "id": media["id"], "time": 21, "settings": json.dumps(FAST)})
+    status, view = call(f"/api/match/trailer?{about}", raw=path.read_bytes())
+    assert status == 200
+    done = wait(lambda: (s := call(f"/api/preview/{view['id']}")[1])["state"] != "running" and s, 60)
+    assert done["state"] == "done" and done["found"]["pictures"] == 4 and 20 < done["found"]["time"] < 25
+    bad = call(f"/api/match/trailer?{about}", raw=b"nothing")[1]
+    done = wait(lambda: (s := call(f"/api/preview/{bad['id']}")[1])["state"] != "running" and s)
+    assert done["state"] == "failed" and done["error"]
+
+
+def test_a_trailer_on_the_command_line(movie, tmp_path, capsys):
+    from upres import cli
+
+    long, path, _scenes = movie
+    common = ["run", long.path, "--model", "none", "--size", "1x", "--codec", "h264", "--software", "--overwrite", "-o", str(tmp_path / "out.mkv")]
+    assert cli.main([*common, "--match-trailer", str(path), "--match-strength", "0.5"]) == 0
+    assert "found 4 scenes of the trailer" in capsys.readouterr().out
+
+
+def test_the_strength_of_the_match():
+    learned = str(match.fit([(small(spoil(scene(1))), small(scene(1)), PLACES)]))
+    frame = np.uint16(spoil(scene(3, 640, 360))) * 257
+    full, half, none = (match.Matcher(learned, s)(frame).astype(float) for s in (1, 0.5, 0))
+    assert np.array_equal(none, frame) and np.abs(half - (full + frame) / 2).max() < 2
