@@ -26,7 +26,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, motion, screen, screenlight, stabilize, unfinished
+from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, stabilize, unfinished
 from .analyze import detect_interlacing
 from .color import ColorGrade, is_cut, layout
 from .temporal import FlickerReducer, Grain, TemporalDenoiser, blend, resize, sharpen
@@ -87,6 +87,7 @@ class Settings:
     follow: bool = True          # keep the filmed screen still when the camera moves
     banding: float = 0.0         # evens out flicker and rolling bands
     screen_color: float = 0.0    # takes away the light around a filmed screen, and its tint
+    match: str = ""              # colors measured from a good picture, see match.Match
     codec: str = "h265"
     quality: str = "high"
     depth: str = "auto"          # auto, 8, 10
@@ -129,6 +130,11 @@ class Settings:
         for key in ("brightness", "contrast", "saturation", "warmth"):
             if not -1 <= getattr(result, key) <= 1:
                 raise SettingsError(f"{key} must be between -1 and 1")
+        if result.match:
+            try:
+                match.Match.parse(result.match)
+            except match.MatchError as e:
+                raise SettingsError(str(e)) from None
         if not re.fullmatch(r"\d+(\.\d+)?x|\d+p", result.size):
             raise SettingsError("size must look like 2x or 2160p")
         if not (0 <= result.start < float("inf") and 0 <= result.end < float("inf")):
@@ -246,7 +252,9 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
         raise SettingsError("Color correction only works on standard video. This video is HDR.")
     if settings.banding > 0 and info.hdr:
         raise SettingsError("Removing flicker and bands only works on standard video. This video is HDR.")
-    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 else 8
+    work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 or settings.match else 8
+    if settings.match and info.hdr:
+        raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
     if settings.screen_color > 0 and info.hdr:
         raise SettingsError("Restoring the colors of a filmed screen only works on standard video. This video is HDR.")
     if settings.faces > 0 and info.hdr:
@@ -362,6 +370,73 @@ def _measure_light(info: ffmpeg.VideoInfo, settings: Settings, message: Callable
         message(f"Measuring the light, {int(100 * done)}%")
 
     return screen.light(info, settings.corners, settings.follow, report)
+
+
+_MATCH_AROUND = 4.0         # seconds before and after, where a good picture is looked for
+
+
+def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarray, time_: float,
+                  message: Callable[[str], None] = lambda _m: None, halted: Callable[[], bool] = lambda: False) -> tuple[list[tuple], float]:
+    """Find a good picture in the video near ``time_``. Returns colors to compare, for ``match.fit``, and the time of that frame."""
+    if info.hdr:
+        raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
+    shown = ffmpeg.framed(info, settings.turn, settings.crop)
+    plan = make_plan(shown, dataclasses.replace(settings, match=""))
+    fps, finder = float(plan.fps), match.Finder(picture)
+    marks, view = screen.Marks.parse(settings.corners) if settings.corners else None, screen.flat_info(shown, settings.corners, settings.shape)
+    around = round(_MATCH_AROUND * fps)
+
+    def frames(first: int, last: int, step: int):
+        """Frames by their number in the video."""
+        first = max(0, first)
+        decoder = ffmpeg.Decoder(shown, ffmpeg.Cleanup(plan.cleanup.deinterlace), start=max(0.0, (first - 0.25) / fps), duration=(last - first + 2) / fps)
+        try:
+            for number, frame in zip(range(first, last + 1), decoder):
+                if halted():
+                    raise Cancelled
+                if (number - first) % step == 0:
+                    yield number, screen.flatten(frame, screen.spot(frame, marks, settings.follow), (view.width, view.height)) if marks else frame
+        finally:
+            decoder.close()
+
+    def fits(first: int, last: int, step: int):
+        """How many details fit in each of those frames, its number, and where the picture lies in it."""
+        coming = frames(first, last, step)
+        with ThreadPoolExecutor(4) as pool:
+            while group := list(itertools.islice(coming, 8)):
+                for (number, _frame), (count, matrix) in zip(group, pool.map(lambda f: finder.place(f[1]), group)):
+                    yield count, number, matrix
+
+    message("Looking for this moment")
+    middle, step, found = int(time_ * fps + 0.01), max(1, round(fps / 5)), []
+    for count, number, _matrix in fits(middle - around, middle + around, step):
+        message(f"Looking for this moment, {min(99, max(0, 100 * (number - middle + around) // (2 * around)))}%")
+        found.append((count, number))
+    # Things that move are sharp in few frames, so look at all of them around the best places.
+    message("Looking more closely")
+    close = {}
+    for _count, near in sorted(found, reverse=True)[:3]:
+        close |= {number: (count, number, matrix) for count, number, matrix in fits(near - step, near + step, 1)}
+    best = sorted((c for c in close.values() if c[2] is not None), key=lambda c: -c[0])[:2]
+    if not best or best[0][0] < match.FEWEST:
+        raise SettingsError("This picture was not found here. Go to the same moment in the video first. "
+                            "If you are there already, try a picture that shows more detail.")
+    # Compare the frame as it is just before its colors are adjusted. The camera often mixes frames, so its neighbours may fit better.
+    plain = dataclasses.replace(settings, model="none", size="1x", ai_denoise=0.0, faces=0.0, sharpen=0.0, grain=0.0, hdr="off", match="",
+                                auto_color=0.0, blacks=0.0, reds=0.0, brightness=0.0, contrast=0.0, saturation=0.0, warmth=0.0)
+    results = []
+    for count, number, matrix in best:
+        if halted():
+            raise Cancelled
+        _before, frame = preview_frame(info, (number + 0.5) / fps, plain, message)
+        # Repaired frames may show fewer details, but these are where they were.
+        for place in (matrix, finder.place(frame)[1]):
+            if place is not None and len((pairs := finder.pairs(frame, place))[0]) > 200:
+                results.append((match.likeness(*pairs[:2]), number, pairs))
+    likeness, number, pairs = max(results, key=lambda r: r[0], default=(0.0, 0, None))
+    if likeness < match.ALIKE:
+        raise SettingsError("This picture shows too little of the same scene. Try another one.")
+    return [pairs], (number + 0.5) / fps
 
 
 # --- Whole videos ---------------------------------------------------------------
@@ -648,7 +723,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
         light = keep("light", lambda: _measure_light(info, settings, message, halted),
                      lambda data: screenlight.Light.load(data["light"]) if data["light"].size else None,
                      lambda made: {"light": made.save() if made else np.zeros(0)})
-    relight = screenlight.Restorer(light, settings.screen_color)
+    relight, matched = screenlight.Restorer(light, settings.screen_color), match.Matcher(settings.match)
     width, height = plan.canvas
     limit = (4096, 2048) if compare == "h264" else (3840, 2160)
     if compare and (width > limit[0] or height > limit[1]):  # hardware H.264 decoders stop at 4096 px
@@ -742,7 +817,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 # Animation repeats frames a lot. Repeats skip both this step and the network.
                 repeated = previous is not None and np.array_equal(frame, previous)
                 if not repeated:
-                    previous, output = frame, grade(relight(frame))
+                    previous, output = frame, grade(matched(relight(frame)))
                 runner.put(graded, (output, repeated))
             runner.put(graded, _END)
 
@@ -970,6 +1045,7 @@ def preview_frame(info: ffmpeg.VideoInfo, time_: float, settings: Settings,
     if settings.screen_color > 0:
         relight = screenlight.Restorer(_measure_light(info, settings, progress or (lambda _m: None), lambda: False), settings.screen_color)
         around = [relight(f) for f in around]
+    around = [match.Matcher(settings.match)(f) for f in around] if settings.match else around
     grade = _color_grade(settings)
     if len(around) > 1:
         measured = grade(around[position])   # settle on this frame's correction first

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import __version__, audio, batch, components, edit, engine, ffmpeg, hdr, models, own_models, pipeline, presets, screen, unfinished, updates
+from . import __version__, audio, batch, components, edit, engine, ffmpeg, hdr, match, models, own_models, pipeline, presets, screen, unfinished, updates
 from .analyze import analyze
 from .batch import VIDEO_EXTENSIONS
 from .pipeline import Cancelled, Paused, Progress, Settings, SettingsError
@@ -134,7 +134,7 @@ class Job:
         info = ffmpeg.framed(original, settings.turn, settings.crop)
         changes: dict = {}
         if info.hdr:
-            changes |= dict.fromkeys(STANDARD_ONLY, 0.0) | {"hdr": "off"}
+            changes |= dict.fromkeys(STANDARD_ONLY, 0.0) | {"hdr": "off", "match": ""}
         if self.find_screen:
             self.progress = Progress("Looking for the screen")
             marks = screen.find(info, info.duration / 3)
@@ -156,7 +156,7 @@ class Job:
 EDITS = ("turn", "crop", "start", "end", "parts")
 
 # Not possible for HDR video.
-STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color")
+STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color", "match")
 
 
 class Preview:
@@ -189,6 +189,7 @@ class App:
         self.wake = threading.Condition(self.lock)
         self.play, self.show = play, show_in_folder
         self.updater = updates.Updater()
+        self.pictures: tuple[object, list] = None, []    # good pictures that were matched, and for which video
         # Closing the console window skips normal cleanup, so clear what old sessions left.
         for old in Path(tempfile.gettempdir()).glob("upres-*"):
             with contextlib.suppress(OSError):
@@ -522,6 +523,32 @@ class App:
         if "before" not in preview.files:
             raise SettingsError(preview.models[0]["error"])
 
+    def match(self, media: str, path: str, settings: Settings, position: float, more: bool) -> Preview:
+        """Match the colors to a good picture. With ``more``, those that were matched before count as well."""
+        info, settings = self.find(media), edit.at(settings, position)
+        try:
+            picture = match.read(path)
+        except match.MatchError as e:
+            raise SettingsError(str(e)) from None
+        # What was compared before is of use only if the video still looks the same.
+        look = (media, settings.corners, settings.shape, settings.follow, settings.screen_color, settings.turn, settings.crop)
+        with self.lock:
+            if "picture" in self.previews:
+                self.previews["picture"].cancel.set()
+            preview = self.previews["picture"] = Preview(f"p{next(self.ids)}")
+
+        def work(preview: Preview):
+            pairs, time_ = pipeline.match_picture(info, settings, picture, position, lambda m: setattr(preview, "message", m), preview.cancel.is_set)
+            known = [*self.pictures[1], pairs] if more and self.pictures[0] == look else [pairs]
+            found = str(match.fit([p for each in known for p in each]))
+            if preview.cancel.is_set():
+                raise Cancelled
+            self.pictures = look, known
+            preview.found = {"match": found, "time": time_, "pictures": len(known)}
+
+        threading.Thread(target=self._guard, args=(work, preview), daemon=True).start()
+        return preview
+
     def _guard(self, work, preview: Preview, *args):
         try:
             work(preview, *args)
@@ -771,6 +798,10 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         if parts == ["api", "upload"]:
             return self._json(self._upload(query["name"], lambda path: self.app.open(path, uploaded=True)))
+        if parts == ["api", "match"]:
+            return self._json(self._upload(query["name"], lambda path: app.match(
+                query["id"], path, Settings.parse(json.loads(query["settings"])), float(query["time"]), query.get("more") == "1").view(),
+                keep=False, limit=match.LARGEST_FILE))
         if parts == ["api", "models", "add"]:
             return self._json(self._upload(query["name"], self._add_model, keep=False, limit=own_models.LARGEST))
         data = self._body()

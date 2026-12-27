@@ -21,7 +21,7 @@ from . import audio, color, ffmpeg
 
 # Settings that may differ between scenes. The others belong to the whole result.
 PER_SCENE = ("model", "ai_denoise", "original", "faces", "deblock", "ghosting", "dust", "scratches", "denoise", "flicker", "auto_color", "blacks",
-             "reds", "brightness", "contrast", "saturation", "warmth", "sharpen", "grain", "stabilize")
+             "reds", "brightness", "contrast", "saturation", "warmth", "match", "sharpen", "grain", "stabilize")
 MOST = 2000
 
 

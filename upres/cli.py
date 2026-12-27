@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -79,6 +80,8 @@ def build_parser(only_given: bool = False) -> argparse.ArgumentParser:
                      "clockwise from the top left, as fractions of the picture")
     run.add_argument("--shape", default="auto", help="proportions of that screen: auto, 4:3, 16:9, 1.85:1, 2:1, 2.39:1")
     run.add_argument("--no-follow", dest="follow", action="store_false", help="the camera stood still, do not track it")
+    run.add_argument("--match", metavar="PICTURE@TIME", default="", help="take the colors from a good picture of one moment, "
+                     "and say about when that is, such as frame.png@1:23")
     run.add_argument("--banding", type=_strength, default=0.0, help="even out flicker and rolling bands")
     run.add_argument("--screen-color", type=_strength, default=0.0, help="give a filmed screen its blacks and colors back")
     run.add_argument("--sharpen", type=_strength, default=0.0)
@@ -215,7 +218,7 @@ def _bench(args) -> int:
 
 
 def _run(args, argv: list[str] | None) -> int:
-    from . import batch, edit, ffmpeg, pipeline, presets, screen
+    from . import batch, edit, ffmpeg, match, pipeline, presets, screen
     from .analyze import analyze
 
     output = Path(args.output) if args.output else None
@@ -292,6 +295,15 @@ def _run(args, argv: list[str] | None) -> int:
                 print(f"{Path(source).name}: {', '.join(result['findings'])}")
                 chosen |= {k: v for k, v in result["settings"].items() if k != "size"}
             settings = pipeline.Settings.parse(chosen)
+            if args.match:
+                picture, _, moment = args.match.rpartition("@")
+                try:
+                    time_ = _seconds(moment)
+                except ValueError:
+                    raise pipeline.SettingsError("Write --match as a picture and a time, such as frame.png@1:23") from None
+                pairs, time_ = pipeline.match_picture(original, settings, match.read(picture), time_)
+                print(f"{Path(source).name}: found that picture at {time_:.2f} s")
+                settings = pipeline.Settings.parse(dataclasses.asdict(settings) | {"match": str(match.fit(pairs))})
             if args.join:
                 clips.append(edit.Clip(original, settings))
                 if len(clips) == len(sources):

@@ -430,6 +430,17 @@ _lights: dict[tuple, screenlight.Light | None] = {}
 MOMENTS = 60
 
 
+def spot(frame: np.ndarray, marks: Marks, follow: bool) -> np.ndarray:
+    """Where the screen is in this one frame, if the camera moved a little."""
+    if not follow:
+        return marks.corners
+    places, fit = marks.corners * frame.shape[1::-1] - 0.5, 0.0
+    for reach in (0.06, 0.03, 0.012):
+        places, fit = _adjust(_smooth_grey(frame), places, reach * frame.shape[1])
+    places = (places + 0.5) / frame.shape[1::-1]
+    return marks.corners if fit < 0.35 or np.abs(places - marks.corners).max() > 0.12 else places
+
+
 def light(info: ffmpeg.VideoInfo, corners: str, follow: bool, on_progress: Callable[[float], None] = lambda _d: None) -> screenlight.Light | None:
     """Study the light and colors of a filmed screen at moments from all over the video."""
     try:
@@ -451,14 +462,7 @@ def light(info: ffmpeg.VideoInfo, corners: str, follow: bool, on_progress: Calla
             decoder.close()
         if frame is None or not marks:
             return frame
-        places = marks.corners
-        if follow:
-            places, fit = places * frame.shape[1::-1] - 0.5, 0.0
-            for reach in (0.06, 0.03, 0.012):
-                places, fit = _adjust(_smooth_grey(frame), places, reach * frame.shape[1])
-            places = (places + 0.5) / frame.shape[1::-1]
-            if fit < 0.35 or np.abs(places - marks.corners).max() > 0.12:
-                places = marks.corners
+        places = spot(frame, marks, follow)
         # Stay clear of the edge, where the dark wall shines in.
         return flatten(frame, places + (places.mean(axis=0) - places) * 0.03, (320, 180))
 

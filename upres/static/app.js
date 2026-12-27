@@ -62,9 +62,10 @@ for (const box of document.querySelectorAll("[data-slider]")) {
     (low ? `<span class="ends"><span>${low}</span><span>${high}</span></span>` : "");
 }
 
+const matching = { pictures: 0, more: false };   // how many good pictures were matched, and whether the next one adds to them
 const colorNames = [...document.querySelectorAll("#color [data-slider]")].map((box) => box.dataset.slider);
 
-const standardOnly = [...colorNames, "faces", "banding", "screen_color"]; // not available for HDR video
+const standardOnly = [...colorNames, "faces", "banding", "screen_color", "match"]; // not available for HDR video
 
 /** What the controls say, whether or not it applies to the open video. */
 function formValues() {
@@ -87,9 +88,10 @@ function readSettings() {
 function fitting(values) {
   const out = { ...values };
   if (media?.hdr) {
-    for (const name of standardOnly) out[name] = 0;
+    for (const name of standardOnly) out[name] = name === "match" ? "" : 0;
     out.hdr = "off";
   }
+  if (out.match) out.auto_color = 0;   // measured from a good picture, there is nothing to guess
   if (!filmed) Object.assign(out, { banding: 0, screen_color: 0, shape: "auto", follow: true });
   else if (out.follow) out.stabilize = 0;
   return out;
@@ -120,6 +122,7 @@ function fillForm(values) {
     if (el?.name !== name) continue;   // there is none, or it is a button whose id is the same
     if (el.type === "range") el.value = Math.round(value * 100);
     else if (el.type === "checkbox") el.checked = value;
+    else if (el.type === "hidden") el.value = value;
     else if ([...el.options].some((o) => o.value === String(value))) el.value = value;
   }
 }
@@ -208,6 +211,14 @@ function refreshSettings() {
 
   $("color").disabled = Boolean(media?.hdr);
   $("color-note").hidden = !media?.hdr;
+  const matched = Boolean(form.elements.match.value);
+  $("match-add").disabled = $("match-more").disabled = !media;
+  $("match-add").textContent = matched ? "Match again" : "Match a good picture";
+  $("match-more").hidden = !matched || !matching.pictures;
+  $("match-remove").hidden = !matched;
+  $("match-note").textContent = !matched ? "Go to a moment you have a good screenshot of, then choose or paste it."
+    : matching.pictures > 1 ? `Colors measured from ${matching.pictures} good pictures.` : "Colors measured from a good picture. Two or three from different scenes work even better.";
+  form.elements.auto_color.disabled = matched;
 
   if (media) {
     const [w, h] = outputSize(settings.size);
@@ -286,7 +297,10 @@ $("preset-delete").onclick = attempt(async () => {
   showPresets();
 });
 
-const saveSettings = () => localStorage.setItem("upres.settings", JSON.stringify(common));
+const saveSettings = () => {
+  localStorage.setItem("upres.settings", JSON.stringify(common));
+  if (common.match) localStorage.setItem("upres.matched", media?.path ?? "any");   // a preset can bring one before a video is open
+};
 
 form.addEventListener("input", (e) => { if (e.target.name) { absorb(); refreshSettings(); } }); // not for the preset, which is about to change them
 form.addEventListener("change", (e) => {
@@ -301,7 +315,8 @@ form.addEventListener("change", (e) => {
 });
 
 $("color-reset").onclick = () => {
-  writeSettings(Object.fromEntries(colorNames.map((name) => [name, 0])));
+  matching.pictures = 0;
+  writeSettings({ ...Object.fromEntries(colorNames.map((name) => [name, 0])), match: "" });
   saveSettings();
   autoPreview();
 };
@@ -320,6 +335,9 @@ function showMedia(data) {
   cancelPreview();
   stopListening();
   stopVideo();
+  if (localStorage.getItem("upres.matched") === "any") localStorage.setItem("upres.matched", data.path);
+  else if (!batch && localStorage.getItem("upres.matched") !== data.path) form.elements.match.value = common.match = "";   // it was measured for one recording
+  matching.pictures = 0;
   media = data;
   filmed = batch?.screens[media.path] ?? null; // corners that were placed before, when going back to a video
   cornering = cropping = false;
@@ -418,9 +436,9 @@ $("batch-close").onclick = closeBatch;
 $("batch-join").onchange = showBatch;
 
 /** Send a file to the server. Resolves to its answer. */
-const send = (file, path) => new Promise((resolve, reject) => {
+const send = (file, path, about = "") => new Promise((resolve, reject) => {
   const request = new XMLHttpRequest();
-  request.open("POST", `/api/${path}?name=` + encodeURIComponent(file.name));
+  request.open("POST", `/api/${path}?name=${encodeURIComponent(file.name)}&${about}`);
   request.setRequestHeader("X-Upres", "1");
   request.upload.onprogress = (e) => busy(e.loaded < e.total ? `Loading ${file.name}, ${Math.round(100 * e.loaded / e.total)}%` : `Checking ${file.name}`);
   request.onloadend = () => {
@@ -441,6 +459,61 @@ async function upload(file) {
 }
 
 // --- Models that the user adds ---
+
+// --- Matching the colors of a good picture ---
+
+const isPicture = (file) => file.type.startsWith("image/");
+
+async function matchPicture(file, more) {
+  if (!media) throw new Error("Open the video first, and go to the moment that the picture shows.");
+  if (media.hdr) throw new Error("Matching a good picture works on standard video only. This one is HDR.");
+  const current = media, request = {};
+  cancelPreview();
+  notify("");
+  stopPlacing();
+  preview = request;
+  busy("Looking for this moment");
+  try {
+    const about = new URLSearchParams({ id: media.id, time: position(), settings: JSON.stringify(readSettings()), more: more ? 1 : 0 });
+    let state = await send(file, "match", about);
+    while (state.state === "running") {
+      busy(state.message);
+      await new Promise((r) => setTimeout(r, 200));
+      if (preview !== request) return;
+      state = await api("preview/" + state.id);
+    }
+    if (preview !== request || media !== current) return;
+    if (state.state === "failed") throw new Error(state.error);
+    if (state.state !== "done") return;
+    matching.pictures = state.found.pictures;
+    writeSettings({ match: state.found.match });
+    saveSettings();
+    $("time").value = state.found.time;
+    seek();
+  } finally {
+    if (preview === request) { preview = null; busy(""); }
+  }
+  startPreview(0);
+}
+$("match-add").onclick = () => { matching.more = false; $("match-file").click(); };
+$("match-more").onclick = () => { matching.more = true; $("match-file").click(); };
+$("match-remove").onclick = () => {
+  matching.pictures = 0;
+  writeSettings({ match: "" });
+  saveSettings();
+  autoPreview();
+};
+$("match-file").onchange = attempt(async () => {
+  const [file] = $("match-file").files;
+  $("match-file").value = "";
+  if (file) await matchPicture(file, matching.more);
+});
+addEventListener("paste", (e) => {
+  const file = [...e.clipboardData?.files ?? []].find(isPicture);
+  if (!file || !app) return;
+  e.preventDefault();
+  attempt(matchPicture)(file, false);
+});
 
 const isModel = (file) => /\.(pth|pt|safetensors)$/i.test(file.name);
 
@@ -495,6 +568,7 @@ addEventListener("drop", (e) => {
   const files = app ? [...e.dataTransfer.files] : [];
   if (!files.length) return;
   if (files.every(isModel)) return attempt(addModels)(files);
+  if (files.every(isPicture)) return attempt(matchPicture)(files[0], false);
   if (program) return program.postMessageWithAdditionalObjects("drop", files);
   attempt(upload)(files[0]);
   if (files.length > 1) notify("Only the first video was opened. Use Open folder for more.");

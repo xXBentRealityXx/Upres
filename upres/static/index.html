@@ -243,6 +243,14 @@
     <fieldset id="color">
       <legend>Color <button type="button" id="color-reset" class="link">Reset</button></legend>
       <p id="color-note" class="note" hidden>These controls work on standard video only. This one is HDR.</p>
+      <div class="group wrap">
+        <button type="button" class="quiet" id="match-add" title="Measures the right colors from a screenshot of the same moment, and uses them for the whole video">Match a good picture</button>
+        <button type="button" class="quiet" id="match-more" hidden>Add another</button>
+        <button type="button" class="quiet" id="match-remove" hidden>Remove match</button>
+      </div>
+      <p id="match-note" class="note"></p>
+      <input type="hidden" name="match">
+      <input type="file" id="match-file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
       <div data-slider="auto_color" data-label="Auto correct"></div>
       <div data-slider="blacks" data-label="Deepen blacks"></div>
       <div data-slider="reds" data-label="Restore reds"></div>

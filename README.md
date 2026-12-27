@@ -142,6 +142,17 @@ blacks, faded reds and tints, changing gradually within a shot and starting fres
 - **Restore reds** strengthens reds and mostly leaves skin tones alone.
 - The rest are ordinary manual controls. Double-click a slider to reset it.
 
+No program can know which colors a film is meant to have, but a good picture of it shows them. Go
+to a moment that you have a good screenshot of, such as a frame of the trailer, and press **Match a
+good picture**. You can also paste the picture or drop it on the window. Upres looks for it up to 4
+seconds before and after, compares both place by place, and uses what it learns for the whole
+video. Differences in size and black bars do not matter.
+
+- **Add another** makes the match better for other scenes. Choose two or three with different
+  colors and light.
+- Do this after **Restore blacks and colors**, the corners and cropping. If you change those, match again.
+- Save a preset to use the match for other videos from the same camera and projector.
+
 If a scene is meant to look dark, warm or hazy, lower Auto correct for it. Color correction
 works on standard video, not HDR.
 
@@ -209,7 +220,7 @@ screen, and you drag any corner that is off. A magnifier helps with precision.
   a recording because a projector never shows real black, and the light of the room comes on top.
   Cameras also misjudge the color of the screen. Upres measures both at 60 moments from all over
   the video, so that every scene gets the same correction. That works best if the video has some
-  different scenes. You can still use **Color** for what is left.
+  different scenes. For what is left, use **Match a good picture** under **Color**.
 - **Reduce flicker and bands** evens out light that changes quickly. Bands that stand still or
   crawl slowly stay, because they cannot be told apart from the picture.
 - **Reduce room echo**, under **Sound**, makes voices sound closer. Leave it off for sound
@@ -265,6 +276,7 @@ cd $env:LOCALAPPDATA\Programs\Upres
 .\upres-cli run noisy.mp4 --model none --size 1x --denoise 0.6      clean only, no AI
 .\upres-cli run tape.avi --blacks 0.8 --reds 0.6 --size 1080p         fix faded color
 .\upres-cli run film.mp4 --corners auto --screen-color 1 --banding 0.6 --ghosting --echo 0.3 --auto     filmed off a screen
+.\upres-cli run film.mp4 --match frame.png@1:23        colors from a good picture of that moment
 .\upres-cli run reel.mov --dust 0.6 --scratches 0.5 --size 1080p      old film
 .\upres-cli run camera.mp4 --ghosting --size 1080p         trails and double images
 .\upres-cli run film.mkv --keep 0:10-1:25 --keep 3:00-4:10 --crop auto
@@ -291,6 +303,7 @@ minutes, which are joined at the end without encoding them again.
 - `video_model.py`: runs the multi-frame model over videos of any length
 - `motion.py`, `stabilize.py`, `faces.py`, `audio.py`: the features of those names
 - `screen.py`: finds, flattens and follows a filmed screen, and evens out flicker
+- `match.py`: matches the colors to a good picture
 - `screenlight.py`: gives a filmed screen its blacks and colors back
 - `rhythm.py`: finds out how a film was mixed when it was filmed or converted
 - `engine.py`: device selection, tiling, recovery when video memory runs out
