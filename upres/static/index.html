@@ -17,6 +17,10 @@
   <p id="media" class="media"></p>
   <p id="device" class="device"></p>
   <button id="version" class="quiet" hidden></button>
+  <div class="views" role="group" aria-label="Settings to show">
+    <button type="button" id="view-basic" title="Only what most videos need">Basic</button>
+    <button type="button" id="view-advanced" title="Everything">Advanced</button>
+  </div>
 </header>
 
 <main>
@@ -57,7 +61,7 @@
           <button id="preview-frame" class="quiet">Preview frame</button>
           <button id="preview-clip" class="quiet">Preview 3 s</button>
           <button id="play" class="quiet" hidden>Pause</button>
-          <label class="check"><input type="checkbox" id="live"> Update automatically</label>
+          <label class="check" title="Previews the frame again whenever you change a setting"><input type="checkbox" id="live"> Auto preview</label>
         </div>
         <div id="marking" class="group">
           <button id="mark-in" class="quiet" title="Export starts here">Set start</button>
@@ -113,17 +117,18 @@
   </section>
 
   <form id="settings" class="settings" aria-label="Settings">
-    <fieldset id="scope" hidden>
-      <legend id="scope-title"></legend>
-      <label class="check"><input type="checkbox" id="scope-own"> <span id="scope-label"></span></label>
-      <p id="scope-note" class="note"></p>
+    <fieldset id="scope" data-basic hidden>
+      <legend data-basic id="scope-title"></legend>
+      <label class="check" data-basic><input type="checkbox" id="scope-own"> <span id="scope-label"></span></label>
+      <p data-basic id="scope-note" class="note"></p>
     </fieldset>
 
-    <fieldset id="presets">
-      <legend>Preset
-        <span><button type="button" id="preset-delete" class="link" hidden>Delete</button>
+    <fieldset id="presets" data-basic>
+      <legend data-basic><b><span class="for-advanced">Preset</span><span class="for-basic">What kind of video is it?</span></b>
+        <span class="for-advanced"><button type="button" id="preset-delete" class="link" hidden>Delete</button>
         <button type="button" id="preset-save" class="link">Save settings</button></span></legend>
       <select id="preset" aria-label="Preset"></select>
+      <div id="kinds" class="kinds" role="group" aria-label="Kind of video" data-basic></div>
       <div id="preset-form" class="stack" hidden>
         <input type="text" id="preset-name" maxlength="60" placeholder="Name, such as Old family DVDs" aria-label="Preset name" autocomplete="off">
         <div class="group">
@@ -131,13 +136,20 @@
           <button type="button" id="preset-cancel" class="quiet">Cancel</button>
         </div>
       </div>
+      <button type="button" id="analyze" class="quiet" title="Measures noise, compression blocks, faded color, ghosting, shake and sound, and sets the repairs" data-basic disabled>Suggest settings</button>
+      <p id="analyze-note" class="note for-basic" data-basic>Measures the video and turns on the repairs it needs.</p>
+      <p id="findings" class="note" role="status" data-basic hidden></p>
+      <div id="also" class="also" data-basic hidden>
+        <p class="note"><b>Also in use:</b> <span id="also-text"></span></p>
+        <div class="group"><button type="button" id="also-show" class="link">Show in Advanced</button><button type="button" id="also-off" class="link" title="Puts these back to what they usually are">Reset these</button></div>
+      </div>
     </fieldset>
 
-    <fieldset id="screen">
-      <legend>Filmed off a screen <button type="button" id="screen-toggle" class="link" disabled>Set up</button></legend>
-      <div id="screen-body" class="stack" hidden>
-        <p id="screen-note" class="note"></p>
-        <div class="group">
+    <fieldset id="screen" data-fold data-basic="filmed">
+      <legend data-basic>Filmed off a screen <button type="button" id="screen-toggle" class="link" disabled>Set up</button></legend>
+      <div id="screen-body" class="stack" data-basic hidden>
+        <p id="screen-note" class="note" data-basic></p>
+        <div class="group" data-basic>
           <button type="button" id="corners-edit" class="quiet">Adjust corners</button>
           <button type="button" id="corners-find" class="quiet">Find again</button>
         </div>
@@ -151,38 +163,27 @@
             <option value="4:3">4:3, older TV</option>
           </select></label>
         <label class="check"><input type="checkbox" name="follow"> Follow the screen if the camera moves</label>
-        <div data-slider="screen_color" data-label="Restore blacks and colors"></div>
+        <div data-basic data-slider="screen_color" data-label="Restore blacks and colors"></div>
         <div data-slider="room_light" data-label="Room light to remove" data-both data-low="Less" data-high="More"></div>
         <div data-slider="edges" data-label="Edges" data-both data-low="Darker" data-high="Brighter"></div>
         <div data-slider="banding" data-label="Reduce flicker and bands"></div>
       </div>
     </fieldset>
 
-    <fieldset id="frame" disabled>
-      <legend>Crop and turn <button type="button" id="frame-reset" class="link" hidden>Reset</button></legend>
-      <div class="group wrap">
+    <fieldset id="frame" data-fold data-basic="framed" disabled>
+      <legend data-basic>Crop and turn <button type="button" id="frame-reset" class="link" hidden>Reset</button></legend>
+      <div class="group wrap" data-basic>
         <button type="button" id="crop" class="quiet">Crop</button>
         <button type="button" id="bars" class="quiet">Remove black bars</button>
         <button type="button" id="turn-left" class="quiet">Turn left</button>
         <button type="button" id="turn-right" class="quiet">Turn right</button>
       </div>
-      <p id="frame-note" class="note" hidden></p>
+      <p id="frame-note" class="note" data-basic hidden></p>
     </fieldset>
 
-    <fieldset>
+    <fieldset id="enhance" data-fold data-basic>
       <legend>Enhance <button type="button" id="compare" class="link" disabled>Compare models</button></legend>
-      <label class="row"><span>AI model</span><select name="model"></select></label>
-      <p id="model-note" class="note"></p>
-      <div class="group">
-        <button type="button" id="model-add" class="link" title="Community models in .pth or .safetensors files, of the types ESRGAN, Compact and SPAN. You can also drop one onto the window.">Add a model</button>
-        <button type="button" id="model-remove" class="link" hidden>Remove this model</button>
-        <input type="file" id="model-file" accept=".pth,.pt,.safetensors" multiple hidden>
-      </div>
-      <div data-slider="ai_denoise" data-label="Smoothing" data-low="Keep texture" data-high="Smooth"></div>
-      <div data-slider="original" data-label="Blend in original"></div>
-      <div data-slider="faces" data-label="Restore faces"></div>
-      <p id="faces-note" class="note" hidden></p>
-      <label class="row"><span>Size</span>
+      <label class="row" data-basic><span>Size</span>
         <select name="size">
           <option value="1x">Same size, clean only</option>
           <option value="2x">2x</option>
@@ -192,13 +193,25 @@
           <option value="2160p">4K (2160p)</option>
           <option value="4320p">8K (4320p)</option>
         </select></label>
-      <p id="size-note" class="note"></p>
+      <p id="size-note" class="note" data-basic></p>
+      <label class="row"><span>AI model</span><select name="model"></select></label>
+      <p id="model-note" class="note"></p>
+      <div class="group">
+        <button type="button" id="model-add" class="link" title="Community models in .pth or .safetensors files, of the types ESRGAN, Compact and SPAN. You can also drop one onto the window.">Add a model</button>
+        <button type="button" id="model-remove" class="link" hidden>Remove this model</button>
+        <input type="file" id="model-file" accept=".pth,.pt,.safetensors" multiple hidden>
+      </div>
+      <div data-slider="ai_denoise" data-label="Smoothing" data-low="Keep texture" data-high="Smooth"></div>
+      <div data-slider="original" data-label="Blend in original"></div>
+      <div data-basic data-slider="faces" data-label="Restore faces"></div>
+      <p id="faces-note" class="note" data-basic hidden></p>
+      <div data-slider="sharpen" data-label="Sharpen"></div>
+      <div data-slider="grain" data-label="Film grain"></div>
     </fieldset>
 
-    <fieldset>
-      <legend>Clean up <button type="button" id="analyze" class="link" disabled>Suggest settings</button></legend>
-      <p id="findings" class="note" hidden></p>
-      <div data-slider="denoise" data-label="Noise reduction"></div>
+    <fieldset id="cleanup" data-fold data-basic>
+      <legend>Clean up</legend>
+      <div data-basic data-slider="denoise" data-label="Noise reduction"></div>
       <div data-slider="deblock" data-label="Compression blocks"></div>
       <div data-slider="flicker" data-label="Flicker reduction"></div>
       <div data-slider="dust" data-label="Dust and dropouts"></div>
@@ -217,9 +230,32 @@
       <p id="lines-note" class="note" hidden></p>
     </fieldset>
 
-    <fieldset>
+    <fieldset id="color" data-fold data-basic>
+      <legend>Color <button type="button" id="color-reset" class="link">Reset</button></legend>
+      <p id="color-note" class="note" data-basic hidden>These controls work on standard video only. This one is HDR.</p>
+      <div class="group wrap" data-basic="matching">
+        <button type="button" class="quiet" id="match-add" title="Measures the right colors from a screenshot of the same moment, and uses them for the whole video">Match a good picture</button>
+        <button type="button" class="quiet" id="match-trailer" title="Finds the scenes that a trailer or clip in good quality shares with this video, and measures the right colors from all of them">Match a trailer</button>
+        <button type="button" class="quiet" id="match-more" hidden>Add another</button>
+        <button type="button" class="quiet" id="match-remove" hidden>Remove match</button>
+      </div>
+      <p id="match-note" class="note" data-basic="matching"></p>
+      <input type="hidden" name="match">
+      <input type="file" id="match-file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+      <input type="file" id="trailer-file" accept="video/*,.mkv,.ts,.m2ts" hidden>
+      <div data-slider="match_strength" data-label="Strength of the match" hidden></div>
+      <div data-basic data-slider="auto_color" data-label="Auto correct color"></div>
+      <div data-slider="blacks" data-label="Deepen blacks"></div>
+      <div data-slider="reds" data-label="Restore reds"></div>
+      <div data-slider="brightness" data-label="Brightness" data-both></div>
+      <div data-slider="contrast" data-label="Contrast" data-both></div>
+      <div data-slider="saturation" data-label="Saturation" data-both></div>
+      <div data-slider="warmth" data-label="Warmth" data-both data-low="Cooler" data-high="Warmer"></div>
+    </fieldset>
+
+    <fieldset id="motion" data-fold data-basic>
       <legend>Motion</legend>
-      <div data-slider="stabilize" data-label="Stabilize"></div>
+      <div data-basic data-slider="stabilize" data-label="Stabilize"></div>
       <label class="row"><span>Frame rate</span>
         <select name="fps">
           <option value="source">Same as source</option>
@@ -242,49 +278,20 @@
       <p id="motion-note" class="note" hidden></p>
     </fieldset>
 
-    <fieldset id="color">
-      <legend>Color <button type="button" id="color-reset" class="link">Reset</button></legend>
-      <p id="color-note" class="note" hidden>These controls work on standard video only. This one is HDR.</p>
-      <div class="group wrap">
-        <button type="button" class="quiet" id="match-add" title="Measures the right colors from a screenshot of the same moment, and uses them for the whole video">Match a good picture</button>
-        <button type="button" class="quiet" id="match-trailer" title="Finds the scenes that a trailer or clip in good quality shares with this video, and measures the right colors from all of them">Match a trailer</button>
-        <button type="button" class="quiet" id="match-more" hidden>Add another</button>
-        <button type="button" class="quiet" id="match-remove" hidden>Remove match</button>
-      </div>
-      <p id="match-note" class="note"></p>
-      <input type="hidden" name="match">
-      <input type="file" id="match-file" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
-      <input type="file" id="trailer-file" accept="video/*,.mkv,.ts,.m2ts" hidden>
-      <div data-slider="match_strength" data-label="Strength of the match" hidden></div>
-      <div data-slider="auto_color" data-label="Auto correct"></div>
-      <div data-slider="blacks" data-label="Deepen blacks"></div>
-      <div data-slider="reds" data-label="Restore reds"></div>
-      <div data-slider="brightness" data-label="Brightness" data-both></div>
-      <div data-slider="contrast" data-label="Contrast" data-both></div>
-      <div data-slider="saturation" data-label="Saturation" data-both></div>
-      <div data-slider="warmth" data-label="Warmth" data-both data-low="Cooler" data-high="Warmer"></div>
-    </fieldset>
-
-    <fieldset>
-      <legend>Finish</legend>
-      <div data-slider="sharpen" data-label="Sharpen"></div>
-      <div data-slider="grain" data-label="Film grain"></div>
-    </fieldset>
-
-    <fieldset id="sound">
+    <fieldset id="sound" data-fold data-basic>
       <legend>Sound <button type="button" id="listen" class="link">Listen</button></legend>
-      <p id="sound-note" class="note" hidden>This video has no sound.</p>
-      <div data-slider="hiss" data-label="Reduce hiss and noise"></div>
+      <p id="sound-note" class="note" data-basic hidden>This video has no sound.</p>
+      <div data-basic data-slider="hiss" data-label="Reduce hiss and noise"></div>
       <label class="check"><input type="checkbox" name="hum"> Remove mains hum</label>
       <div data-slider="echo" data-label="Reduce room echo"></div>
       <div data-slider="level" data-label="Even out volume"></div>
       <label id="hear-original" class="check" hidden><input type="checkbox"> Hear the original</label>
     </fieldset>
 
-    <fieldset>
-      <legend>Export</legend>
+    <fieldset id="output" data-fold data-basic>
+      <legend data-basic>Export</legend>
       <label class="row"><span>Format</span><select name="codec"></select></label>
-      <label class="row"><span>Quality</span>
+      <label class="row" data-basic><span>Quality</span>
         <select name="quality">
           <option value="best">Best, large files</option>
           <option value="high">High</option>
@@ -305,12 +312,12 @@
         </select></label>
       <p id="hdr-note" class="note" hidden></p>
       <label class="check"><input type="checkbox" name="hardware"> <span id="hardware-label">Encode on the GPU</span></label>
-      <label class="stack"><span>Save in</span>
+      <label class="stack" data-basic><span>Save in</span>
         <span class="with-button"><input type="text" id="folder" spellcheck="false" autocomplete="off">
         <button type="button" id="choose-folder" class="quiet">Choose</button></span></label>
     </fieldset>
 
-    <div class="export"><button type="submit" id="export" class="primary" disabled>Export video</button></div>
+    <div class="export"><p id="export-note" class="note for-advanced"></p><button type="submit" id="export" class="primary" disabled>Export video</button></div>
   </form>
 </main>
 

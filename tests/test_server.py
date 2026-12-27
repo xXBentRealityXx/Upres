@@ -1,4 +1,6 @@
+import dataclasses
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -10,6 +12,7 @@ import numpy as np
 import pytest
 
 from upres import server
+from upres.pipeline import Settings
 
 
 @pytest.fixture
@@ -367,3 +370,14 @@ def test_updates_need_the_windows_program(call, tmp_path):
     status, answer = call("/api/update/use", {"path": str(tmp_path / "Upres-Setup-9.exe")})
     assert status == 400 and "not an installer" in answer["error"]
     assert call("/api/update/install", {})[0] == 400 and call("/api/update/nonsense", {})[0] == 404
+
+
+def test_every_setting_has_one_control():
+    page = (Path(server.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+    controls = re.findall(r'<(?:input|select)[^>]*\sname="(\w+)"', page) + re.findall(r'data-slider="(\w+)"', page)
+    elsewhere = {"corners", "start", "end", "device", "tile", "turn", "crop", "parts"}            # set on the picture, the timeline or by the program
+    assert len(controls) == len(set(controls)) and set(controls) == {f.name for f in dataclasses.fields(Settings)} - elsewhere
+    ids = re.findall(r'\sid="([\w-]+)"', page)
+    assert len(ids) == len(set(ids))
+    used = set(re.findall(r'\$\("([\w-]+)"\)', (Path(server.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")))
+    assert used <= set(ids)

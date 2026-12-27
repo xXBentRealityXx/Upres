@@ -23,15 +23,30 @@ console window open while you use it.
 1. Open a video, or drop one on the window. On Windows you can also right-click a video and
    choose **Open with**. In a browser, a dropped file has to be copied first, so opening is
    better for large files.
-2. Press **Suggest settings** to measure noise, compression blocks, interlacing, faded color,
-   camera shake, hum and hiss. It switches on repairs, but leaves stabilizing to you.
-3. Choose a model and size. **Preview frame** shows a before/after you can drag, zoom and pan.
-   **Preview 3 s** plays a processed clip, which is the only way to judge flicker and motion.
+   The window starts in the **Basic** view. See [Basic and Advanced](#basic-and-advanced).
+2. Say what kind of video it is, then press **Suggest settings** to measure noise, compression
+   blocks, interlacing, faded color, camera shake, hum and hiss. It switches on repairs, but
+   leaves stabilizing to you.
+3. Choose a size, and in the Advanced view a model. **Preview frame** shows a before/after you can
+   drag, zoom and pan. **Preview 3 s** plays a processed clip, which is the only way to judge flicker and motion.
    **Listen** plays 8 seconds of repaired sound, and lets you switch to the original.
 4. Press **Export video**. Exports queue up and run one at a time.
    The viewer follows the export as it works, with the original beside it, and you can zoom, pan
    and move the divider while it runs. Moving the timeline or pressing **Stop watching** goes back
    to your video. **Watch** in the list of exports picks it up again.
+
+### Basic and Advanced
+
+Switch between the two views at the top right. Nothing you have set changes when you do.
+
+- **Basic** asks what kind of video it is and shows the few settings that most videos need. Kinds
+  are the ready-made presets and those you saved. If something is on that this view has no control
+  for, it is listed under **Also in use**. From there you can show it in Advanced or reset it.
+  Controls for filmed screens, turned or cropped videos and separate parts appear when you need them.
+- **Advanced** has everything. Click the title of a section to fold it. A folded section shows
+  what is on in it.
+
+The rest of this page describes the Advanced view.
 
 ### Cutting, cropping and joining
 
@@ -135,7 +150,7 @@ grain. AI models invent plausible detail. Do not rely on them to read a face or 
 
 ### Color
 
-For old tape and film, start with **Auto correct**. It measures each shot and fixes greyed
+For old tape and film, start with **Auto correct color**. It measures each shot and fixes greyed
 blacks, faded reds and tints, changing gradually within a shot and starting fresh at each cut.
 
 - **Deepen blacks** finds the darkest part of the picture and pulls it down to true black.
@@ -158,7 +173,7 @@ video. Differences in size and black bars do not matter.
 - Do this after **Restore blacks and colors**, the corners and cropping. If you change those, match again.
 - Save a preset to use the match for other videos from the same camera and projector.
 
-If a scene is meant to look dark, warm or hazy, lower Auto correct for it. Color correction
+If a scene is meant to look dark, warm or hazy, lower Auto correct color for it. Color correction
 works on standard video, not HDR.
 
 ### Old film and tape

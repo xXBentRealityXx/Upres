@@ -67,6 +67,113 @@ const colorNames = [...document.querySelectorAll("#color [data-slider]")].map((b
 
 const standardOnly = [...colorNames, "faces", "banding", "screen_color", "match", "edges"]; // not available for HDR video
 
+// --- Basic and advanced view ---
+
+const basic = () => document.body.classList.contains("basic");
+const names = { match: "Matched colors" };   // what each setting is called
+for (const el of form.elements) {
+  if (!el.name || el.type === "hidden") continue;
+  names[el.name] = (el.closest("[data-slider]")?.dataset.label ?? el.closest("label").querySelector("span")?.textContent ?? el.closest("label").textContent).trim();
+}
+const folding = new Map();                   // sections that can be folded, with the place for their summary
+let unfolded = ["screen", "enhance", "cleanup", "color", "output"];
+try { unfolded = JSON.parse(localStorage.getItem("upres.unfolded")) ?? unfolded; } catch { /* use the usual ones */ }
+
+function fold(section, folded) {
+  section.classList.toggle("folded", folded);
+  section.querySelector(".fold").setAttribute("aria-expanded", !folded);
+}
+for (const section of form.querySelectorAll("fieldset[data-fold]")) {
+  const legend = section.querySelector("legend"), title = legend.firstChild, summary = document.createElement("small");
+  const button = Object.assign(document.createElement("button"), { type: "button", className: "fold", textContent: title.textContent.trim() });
+  button.append(summary);
+  title.replaceWith(button);
+  folding.set(section, summary);
+  fold(section, !unfolded.includes(section.id));
+  button.onclick = () => {
+    if (basic() || (section.id === "screen" && !filmed)) return;
+    fold(section, !section.classList.contains("folded"));
+    refreshSettings();
+    localStorage.setItem("upres.unfolded", JSON.stringify([...folding.keys()].filter((s) => !s.classList.contains("folded")).map((s) => s.id)));
+  };
+}
+
+function useView(name) {
+  document.body.classList.toggle("basic", name === "basic");
+  for (const button of form.querySelectorAll(".fold")) button.tabIndex = name === "basic" ? -1 : 0;   // nothing folds there
+  for (const id of ["basic", "advanced"]) $("view-" + id).setAttribute("aria-pressed", id === name);
+}
+for (const name of ["basic", "advanced"]) $("view-" + name).onclick = () => {
+  localStorage.setItem("upres.view", name);
+  showPresetForm(false);
+  useView(name);
+  form.scrollTop = 0;
+  refreshSettings();
+};
+
+/** Settings that differ from the usual ones and have an effect on the open video. */
+function inUse(settings) {
+  const usual = fitting(app.defaults);
+  return Object.keys(names).filter((name) => {
+    if (name === "match_strength" && !settings.match) return false;
+    if (name === "room_light" && !settings.screen_color) return false;
+    if (form.elements[name].closest("[data-slider]")?.hidden || form.elements[name].closest("fieldset").disabled) return false;
+    const [a, b] = [settings[name], usual[name]];
+    return typeof a === "number" && typeof b === "number" ? Math.abs(a - b) > 0.004 : String(a) !== String(b);
+  });
+}
+function describe(name, value) {
+  const el = form.elements[name];
+  if (el.type === "hidden") return names[name];
+  if (el.type === "checkbox") return value ? names[name] : names[name] + ": off";
+  if (el.type === "range") return `${names[name]} ${"both" in el.closest("[data-slider]").dataset && value > 0 ? "+" : ""}${Math.round(value * 100)}${"both" in el.closest("[data-slider]").dataset ? "" : "%"}`;
+  return `${names[name]}: ${[...el.options].find((o) => o.value === String(value))?.text ?? value}`;
+}
+/** Whether the basic view has a control for a setting. */
+function isBasic(name) {
+  if (name === "match") return document.body.classList.contains("matching");
+  const place = form.elements[name].closest("[data-basic]:not(fieldset, #screen-body)")?.dataset.basic;
+  return place !== undefined && (!place || document.body.classList.contains(place));
+}
+const fileOnly = ["codec", "depth", "hardware"];  // they change the file, not the picture
+const hiddenInUse = () => inUse(readSettings()).filter((name) => !isBasic(name) && !fileOnly.includes(name));
+
+function showViews(settings) {
+  const { turn, crop } = frame();
+  const classes = document.body.classList;
+  classes.toggle("filmed", Boolean(filmed));
+  classes.toggle("framed", Boolean(turn || crop || cropping));
+  classes.toggle("matching", Boolean(filmed || settings.match));
+  classes.toggle("parted", edits?.parts.length > 1);
+  if (!filmed) fold($("screen"), false);   // there is nothing to fold yet
+  const used = inUse(settings);
+  for (const [section, summary] of folding) {
+    const here = used.filter((name) => section.contains(form.elements[name])).map((name) => describe(name, settings[name]));
+    if (section.id === "frame") here.push(...(turn ? [`Turned ${turn}°`] : []), ...(crop ? ["Cropped"] : []));
+    if (section.id === "output") here.unshift(...(here.some((text) => text.startsWith(names.codec)) ? [] : [app.codecs.find((c) => c.id === settings.codec).name]));
+    summary.textContent = section.classList.contains("folded") && !basic() ? here.join(", ") : "";
+    summary.title = summary.textContent;
+  }
+  const hidden = basic() ? hiddenInUse() : [];
+  $("analyze-note").hidden = !$("findings").hidden;
+  $("also").hidden = !hidden.length;
+  $("also-text").textContent = hidden.map((name) => describe(name, settings[name])).join(", ") + ".";
+}
+$("also-show").onclick = () => {
+  for (const name of hiddenInUse()) {
+    const section = form.elements[name].closest("fieldset");
+    if (folding.has(section)) fold(section, false);
+  }
+  $("view-advanced").click();
+};
+$("also-off").onclick = () => {
+  const off = hiddenInUse();
+  if (off.includes("match")) matching.pictures = 0;
+  writeSettings(Object.fromEntries(off.map((name) => [name, app.defaults[name]])));
+  saveSettings();
+  autoPreview();
+};
+
 /** What the controls say, whether or not it applies to the open video. */
 function formValues() {
   const out = {};
@@ -229,12 +336,15 @@ function refreshSettings() {
   } else {
     $("size-note").textContent = "";
   }
+  $("export-note").textContent = media ? [outputSize(settings.size).join(" × "), codec.name, settings.hdr !== "off" ? "HDR" : "", drawn ? `${+to.toFixed(2)} fps` : ""].filter(Boolean).join(", ") : "";
+  showViews(settings);
 }
 
 // --- Presets ------------------------------------------------------------------
 
 const fileChoices = ["codec", "quality", "depth", "hardware"]; // ready-made presets leave these alone
-let lastPreset = "";      // the user's own preset that was applied last
+let lastPreset = localStorage.getItem("upres.kind") ?? "";      // the preset that was applied last
+const plainKind = { name: "Something else", own: false, screen: false, settings: {} };
 let expectScreen = false; // a preset for filmed screens was chosen before a video was open
 
 function presetValues(preset) {
@@ -258,17 +368,33 @@ function showPresets() {
     ...(own.children.length ? [own] : []), group("Ready-made", false));
   $("preset").value = current?.name ?? "";
   $("preset-delete").hidden = !current?.own;
+  // In the basic view, a preset says what kind of video it is. So it stays chosen when something is changed.
+  const kinds = [...app.presets.filter((p) => !p.own), plainKind, ...app.presets.filter((p) => p.own)];
+  const chosen = kinds.find((p) => p.name === lastPreset) ?? current ?? plainKind;
+  const focused = $("kinds").contains(document.activeElement) ? document.activeElement.textContent : null;
+  $("kinds").replaceChildren(...kinds.map((preset) => {
+    const button = Object.assign(document.createElement("button"), { type: "button", textContent: preset.name });
+    button.setAttribute("aria-pressed", preset === chosen);
+    button.onclick = attempt(() => usePreset(preset));
+    return button;
+  }));
+  if (focused) [...$("kinds").children].find((b) => b.textContent === focused)?.focus();
 }
 
-$("preset").onchange = attempt(async () => {
-  const preset = app.presets.find((p) => p.name === $("preset").value);
-  if (!preset) return;
+async function usePreset(preset) {
   lastPreset = preset.name;
+  localStorage.setItem("upres.kind", lastPreset);
+  $("findings").hidden = true;
+  if (basic() && filmed && !preset.screen) removeScreen();
   writeSettings(presetValues(preset));
   saveSettings();
   expectScreen = preset.screen && !media;
   if (preset.screen && media && !filmed) await setUpScreen();
   else autoPreview();
+}
+$("preset").onchange = attempt(async () => {
+  const preset = app.presets.find((p) => p.name === $("preset").value);
+  if (preset) await usePreset(preset);
 });
 
 const showPresetForm = (on) => {
@@ -282,6 +408,7 @@ const savePreset = attempt(async () => {
   const name = $("preset-name").value.trim().replace(/\s+/g, " ");
   app.presets = await api("presets", { name, settings: formValues(), screen: Boolean(filmed) });
   lastPreset = name;
+  localStorage.setItem("upres.kind", name);
   notify("");
   showPresetForm(false);
   showPresets();
@@ -296,6 +423,7 @@ $("preset-name").onkeydown = (e) => {
 $("preset-delete").onclick = attempt(async () => {
   app.presets = await api("presets/delete", { name: $("preset").value });
   lastPreset = "";
+  localStorage.removeItem("upres.kind");
   showPresets();
 });
 
@@ -979,17 +1107,18 @@ async function setUpScreen() {
   writeSettings({ banding: now.banding || 0.6, screen_color: now.screen_color || 1, echo: now.echo || 0.3 });
   saveSettings();
 }
+function removeScreen() {
+  filmed = null;
+  if (batch) batch.screens = {};
+  showBatch();
+  editCorners(false);
+  cancelPreview();
+  seek();
+}
 $("screen-toggle").onclick = () => {
-  if (filmed) {
-    filmed = null;
-    if (batch) batch.screens = {};
-    showBatch();
-    editCorners(false);
-    cancelPreview();
-    seek();
-    return autoPreview();
-  }
-  return setUpScreen();
+  if (!filmed) return setUpScreen();
+  removeScreen();
+  autoPreview();
 };
 $("corners-find").onclick = findScreen;
 $("corners-edit").onclick = () => {
@@ -1948,7 +2077,7 @@ addEventListener("keydown", (e) => {
     $("time").dispatchEvent(new Event("input"));
   } else if (e.key === " ") { e.preventDefault(); togglePlay(); }
   else if (e.key === "p") startPreview(0);
-  else if (e.key === "s") $("split").click();
+  else if (e.key === "s") { if ($("split").offsetParent) $("split").click(); }
   else if (e.key === "Delete") { if (!$("leave-out").hidden) $("leave-out").click(); }
   else if (e.key === "PageUp" || e.key === "PageDown") { e.preventDefault(); goToPart(selected.from + (e.key === "PageUp" ? -1 : 1)); }
   else if (e.key === "b" && !holding) { holding = true; draw(); }
@@ -1971,6 +2100,8 @@ attempt(async () => {
   $("live").checked = (localStorage.getItem("upres.live") ?? (gpu ? "1" : "0")) === "1";
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem("upres.settings")) || {}; } catch { /* start fresh */ }
+  // Who has used Upres before keeps seeing everything.
+  useView(localStorage.getItem("upres.view") ?? (Object.keys(saved).length ? "advanced" : "basic"));
   writeSettings({ ...app.defaults, ...saved });
   if (app.problem) notify(app.problem);
   $("empty-text").textContent = program ? "Drop videos or a folder here" : "Drop a video here";
