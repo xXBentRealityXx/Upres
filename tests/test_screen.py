@@ -221,6 +221,25 @@ def test_good_colors_hardly_change():
     assert screenlight.measure([]) is None and screenlight.measure([np.zeros((90, 160, 3), np.uint8)] * 3) is None
 
 
+def test_coarse_shadows_do_not_tear_into_patches():
+    light = screenlight.Light(np.full(3, (12 / 255) ** 2.2), np.eye(6)[0], np.full(3, 1.5), 1.0, 1.1)
+    frame = np.full((360, 640, 3), 12, np.uint8)
+    frame[:, 320:] = 14                                                       # one patch of compression next to another
+    frame[100:140, 40:80] = 90
+    out = screenlight.Restorer(light, 1)(frame) / 257
+    row = out[300].mean(axis=1)
+    assert row[5] < 3 and row[-5] - row[5] < 9 and np.abs(np.diff(row)).max() < 1.2   # the true curve jumps by 10 at once
+    assert out[120, 60].mean() > 90 and np.abs(np.diff(out[120].mean(axis=1))).max() > 60
+
+
+def test_dark_films_stay_dark():
+    truth = [p * (1 if i % 6 == 0 else 0.25) for i, p in enumerate(scenes(24))]
+    seen = [lit(p, veil=(0.002, 0.002, 0.002), tint=(1, 1, 1)) for p in truth]
+    restorer = screenlight.Restorer(screenlight.measure(seen), 1)
+    ratio = np.mean([(restorer(f) / 65535).mean() for f in seen]) / np.mean(truth)
+    assert 0.8 < ratio < 1.2
+
+
 def test_exports_and_previews_get_the_same_colors(save, tmp_path, decode):
     truth = [p for p in scenes(12) for _ in range(5)]
     info = save(filmed([cv2.resize(lit(p), (400, 225)) for p in truth], [CORNERS] * 60))
