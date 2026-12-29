@@ -23,6 +23,7 @@ from . import smear
 
 SPAN = 30                       # frames that are looked at together
 FEWEST = 12
+_FEW = 12                       # frames in which the exposure hardly changes
 BANDS = 8                       # the picture is measured in this many strips, from top to bottom
 _FILMS = (24.0, 25.0)           # frame rates that things are made in
 _SHORTEST = 0.25                # exposure. Smooth motion can look like a shorter one, and that mixes few frames anyway.
@@ -76,11 +77,11 @@ def _surprise_of(common: np.ndarray, noise: float = _NOISE) -> np.ndarray:
 
 
 @functools.lru_cache(64)
-def _table(pulldown: bool, rate: float, count: int) -> np.ndarray:
+def _table(pulldown: bool, rate: float, count: int, noise: float = _NOISE) -> np.ndarray:
     """``_surprise`` for all exposures and phases."""
     phases = np.arange(0, 2 if pulldown else 1, _PHASE)
     begin = phases[:, None] + rate * np.arange(count)
-    return np.stack([_surprise(_shares(pulldown, begin, e * rate)) for e in _EXPOSURES]).reshape(len(_EXPOSURES), len(phases), -1).astype(np.float32)
+    return np.stack([_surprise(_shares(pulldown, begin, e * rate), noise) for e in _EXPOSURES]).reshape(len(_EXPOSURES), len(phases), -1).astype(np.float32)
 
 
 def possible(fps: float) -> list[tuple[bool, float]]:
@@ -134,7 +135,8 @@ class Finder:
     def look(self) -> Rhythm | None:
         """The rhythm of the last frames, or None if there is none."""
         found, before = self._look(), self.smear
-        if found and self._smears.look(self._raw, found.linear, lambda grams, numbers: self._unexplained(found, grams, numbers)) != before:
+        if found and self._smears.look(self._raw, found.linear, lambda grams, numbers: self._unexplained(found, grams, numbers),
+                                        lambda grams, numbers: self._shortly(found, grams, numbers)) != before:
             raw = list(self._raw)
             self._known.clear()
             for (_n, last), (number, picture) in zip(raw, raw[1:]):
@@ -146,6 +148,20 @@ class Finder:
         """How much of what changes does not follow from the rhythm, at best."""
         rhythm = self._refine(found, products, numbers, noise=_LITTLE)
         return float((_surprise(rhythm.shares(numbers, _HEIGHTS), _LITTLE) * products).sum())
+
+    def _shortly(self, found: Rhythm, products: np.ndarray, numbers: np.ndarray) -> float:
+        """The same for a few frames at a time, as the exposure can change."""
+        left = 0.0
+        for start in range(0, len(numbers) - _FEW + 1, _FEW // 2):
+            few, part = numbers[start:start + _FEW], products[:, start:start + _FEW, start:start + _FEW]
+            part = part - part.mean(1, keepdims=True)
+            part -= part.mean(2, keepdims=True)
+            fits, first = self._local(part, found, int(few[0]), _LITTLE)
+            exposure, phase = np.unravel_index(fits.argmin(), fits.shape)
+            rhythm = replace(found, exposure=float(_EXPOSURES[exposure]), phase=float((first + phase * _PHASE) % 2))
+            rhythm = self._refine(rhythm, part, few, ("phase", "exposure"), _LITTLE)
+            left += float((_surprise(rhythm.shares(few, _HEIGHTS), _LITTLE) * part).sum())
+        return left
 
     def _look(self) -> Rhythm | None:
         count = len(self._known)
@@ -223,9 +239,9 @@ class Finder:
         return best
 
     @staticmethod
-    def _local(products: np.ndarray, found: Rhythm, first: int) -> tuple[np.ndarray, float]:
+    def _local(products: np.ndarray, found: Rhythm, first: int, noise: float = _NOISE) -> tuple[np.ndarray, float]:
         """How unexpected a few frames are, as [exposure, phase], and what the first phase stands for."""
-        table = _table(found.pulldown, found.rate, products.shape[-1])
+        table = _table(found.pulldown, found.rate, products.shape[-1], noise)
         left = np.einsum("epk,bk->bep", table, products.reshape(BANDS, -1).astype(np.float32), optimize=True)
         total = np.zeros(left.shape[1:])
         for band, shift in enumerate(found.roll * found.rate * _HEIGHTS / _PHASE):

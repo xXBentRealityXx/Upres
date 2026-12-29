@@ -238,6 +238,21 @@ def test_the_blending_of_the_camera_is_found_and_undone():
     assert undone[1].dtype == np.uint8 and gap(undone) < 0.6 * gap(seen)
 
 
+def test_the_blending_is_found_although_the_camera_shakes_and_changes_its_exposure():
+    films = [f * 0.35 + 0.25 for f in quick_shots(170)]
+    ways = [filmed(films, rhythm.Rhythm(True, 0.7992, 0.37, exposure, 0.5))[0] for exposure in (0.95, 0.5, 0.75)]
+    rng, place, seen = np.random.default_rng(4), np.zeros(2), []
+    for i in range(len(ways[0])):
+        place = 0.9 * place + rng.normal(0, 0.4, 2)
+        frame = cv2.resize(ways[i // 25 % 3][i], (568, 320))
+        seen.append(cv2.warpAffine(frame, np.float32([[1, 0, place[0]], [0, 1, place[1]]]), (568, 320), borderMode=cv2.BORDER_REPLICATE))
+    plain = noisy(seen)
+    found = learned(blended([f.astype(np.float32) for f in plain]))
+    assert found.smear and np.mean(found._smears._sides) < -0.1
+    clean = learned(plain)
+    assert clean.smear is None and np.mean(clean._smears._sides) > -0.05
+
+
 def test_the_exposure_may_change():
     films = quick_shots()
     long, short = (filmed(films, rhythm.Rhythm(True, 0.7992, 0.37, exposure, 0.5))[0] for exposure in (0.9, 0.4))

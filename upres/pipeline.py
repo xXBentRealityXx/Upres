@@ -26,7 +26,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, stabilize, trailer, unfinished
+from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, soundtrack, stabilize, trailer, unfinished
 from .analyze import detect_interlacing
 from .color import ColorGrade, is_cut, layout
 from .temporal import FlickerReducer, Grain, TemporalDenoiser, blend, resize, sharpen
@@ -47,6 +47,9 @@ class Paused(Exception):
 
 class SettingsError(ValueError):
     pass
+
+
+_STANDARD = "only works on standard video. This video is HDR. Convert it to standard color first, under HDR."
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,7 @@ class Settings:
     hum: bool = False
     level: float = 0.0           # evens out quiet and loud passages
     echo: float = 0.0            # reduces the sound of the room
+    sound: str = ""              # a better recording to use instead, see soundtrack.Soundtrack
     corners: str = ""            # where a filmed screen is, see screen.Marks; empty for normal video
     shape: str = "auto"          # proportions of that screen: auto, 16:9, 2.39:1, ...
     follow: bool = True          # keep the filmed screen still when the camera moves
@@ -94,7 +98,7 @@ class Settings:
     codec: str = "h265"
     quality: str = "high"
     depth: str = "auto"          # auto, 8, 10
-    hdr: str = "off"             # or the brightest highlights in nits, see hdr.PEAKS; for standard video
+    hdr: str = "off"             # the brightest highlights in nits, see hdr.PEAKS, for standard video, or "standard" to end HDR
     hardware: bool = True
     device: str = "auto"
     tile: int = 0
@@ -120,7 +124,7 @@ class Settings:
         result = cls(**values)
         choices = {"model": {*models.available(), "none"}, "codec": set(ffmpeg.CODECS), "quality": set(ffmpeg.QUALITIES),
                    "depth": {"auto", "8", "10"}, "deinterlace": {"auto", "off", "on", "double", "telecine"},
-                   "slow": {1, 2, 4, 8}, "turn": {0, 90, 180, 270}, "hdr": {"off", *hdr.PEAKS}, "shape": {"auto", *screen.SHAPES}, "fps": {"source", "2x", "4x", "24", "25", "30", "50", "60", "120"},
+                   "slow": {1, 2, 4, 8}, "turn": {0, 90, 180, 270}, "hdr": {"off", "standard", *hdr.PEAKS}, "shape": {"auto", *screen.SHAPES}, "fps": {"source", "2x", "4x", "24", "25", "30", "50", "60", "120"},
                    "device": {"auto", *(d["id"] for d in engine.available_devices())}}
         for key, allowed in choices.items():
             if getattr(result, key) not in allowed:
@@ -137,6 +141,11 @@ class Settings:
             try:
                 match.Match.parse(result.match)
             except match.MatchError as e:
+                raise SettingsError(str(e)) from None
+        if result.sound:
+            try:
+                soundtrack.Soundtrack.parse(result.sound)
+            except soundtrack.SoundError as e:
                 raise SettingsError(str(e)) from None
         if not re.fullmatch(r"\d+(\.\d+)?x|\d+p", result.size):
             raise SettingsError("size must look like 2x or 2160p")
@@ -186,13 +195,18 @@ class Plan:
     colors: ffmpeg.VideoInfo     # the video whose kind of colors the result has
 
 
+def opened(info: ffmpeg.VideoInfo, settings: Settings) -> ffmpeg.VideoInfo:
+    """The video as it is read: turned, cropped, and in standard colors if the settings ask for them."""
+    return ffmpeg.framed(info, settings.turn, settings.crop, settings.hdr == "standard")
+
+
 def seen(info: ffmpeg.VideoInfo, settings: Settings) -> ffmpeg.VideoInfo:
     """The video as most steps see it: a filmed screen already fills the picture."""
     return screen.flat_info(info, settings.corners, settings.shape)
 
 
 def output_size(info: ffmpeg.VideoInfo, settings: Settings) -> tuple[int, int]:
-    info, size = seen(ffmpeg.framed(info, settings.turn, settings.crop), settings), settings.size
+    info, size = seen(opened(info, settings), settings), settings.size
     width, height = info.display_width, info.display_height
     if size.endswith("x"):
         factor = float(size[:-1])
@@ -236,12 +250,12 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
         needed = max(width / source.width, height / source.height)
         options = [s for s in (1, 2, 4) if models.find(settings.model).scale % s == 0]
         net_scale = next((s for s in options if s >= needed * 0.99), options[-1])
-    if settings.hdr != "off":
+    if settings.hdr in hdr.PEAKS:
         if info.hdr:
             raise SettingsError("This video is HDR already. Turn off the conversion to HDR.")
         if settings.codec == "h264":
             raise SettingsError("H.264 cannot hold HDR video. Choose H.265 or another format.")
-    if settings.codec == "prores" or settings.hdr != "off":
+    if settings.codec == "prores" or settings.hdr in hdr.PEAKS:
         output_bits = 10
     elif settings.depth != "auto":
         output_bits = int(settings.depth)
@@ -252,18 +266,18 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
         output_bits = shared.bits
     grading = _color_grade(settings).active
     if grading and info.hdr:
-        raise SettingsError("Color correction only works on standard video. This video is HDR.")
+        raise SettingsError(f"Color correction {_STANDARD}")
     if settings.banding > 0 and info.hdr:
-        raise SettingsError("Removing flicker and bands only works on standard video. This video is HDR.")
+        raise SettingsError(f"Removing flicker and bands {_STANDARD}")
     work_bits = 16 if info.bits > 8 or output_bits > 8 or grading or settings.banding > 0 or settings.screen_color > 0 or settings.match or settings.edges else 8
     if settings.edges and info.hdr:
-        raise SettingsError("Brighter or darker edges only work on standard video. This video is HDR.")
+        raise SettingsError(f"Changing the edges {_STANDARD}")
     if settings.match and info.hdr:
-        raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
+        raise SettingsError(f"Matching a good picture {_STANDARD}")
     if settings.screen_color > 0 and info.hdr:
-        raise SettingsError("Restoring the colors of a filmed screen only works on standard video. This video is HDR.")
+        raise SettingsError(f"Restoring the colors of a filmed screen {_STANDARD}")
     if settings.faces > 0 and info.hdr:
-        raise SettingsError("Face restoration only works on standard video. This video is HDR.")
+        raise SettingsError(f"Face restoration {_STANDARD}")
     fps = cleanup.fps(info.fps)
     output_fps = shared.fps if shared else motion.target_rate(fps, settings.fps)
     if output_fps > 240:
@@ -387,9 +401,9 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
 
     With ``quick``, small copies of the frames have to do for finding the best one.
     """
-    if info.hdr:
-        raise SettingsError("Matching a good picture only works on standard video. This video is HDR.")
-    shown = ffmpeg.framed(info, settings.turn, settings.crop)
+    shown = opened(info, settings)
+    if shown.hdr:
+        raise SettingsError(f"Matching a good picture {_STANDARD}")
     plan = make_plan(shown, dataclasses.replace(settings, match=""))
     fps, finder = float(plan.fps), match.Finder(picture)
     seeker, tries, enough = (match.Finder(picture, 640), 1, match.FEWEST // 2) if quick else (finder, 2, match.FEWEST)
@@ -435,7 +449,7 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
         raise SettingsError("This picture was not found here. Go to the same moment in the video first. "
                             "If you are there already, try a picture that shows more detail.")
     # Compare the frame as it is just before its colors are adjusted. The camera often mixes frames, so its neighbours may fit better.
-    plain = dataclasses.replace(settings, model="none", size="1x", ai_denoise=0.0, faces=0.0, sharpen=0.0, grain=0.0, hdr="off", match="", edges=0.0,
+    plain = dataclasses.replace(settings, model="none", size="1x", ai_denoise=0.0, faces=0.0, sharpen=0.0, grain=0.0, hdr="standard", match="", edges=0.0,
                                 auto_color=0.0, blacks=0.0, reds=0.0, brightness=0.0, contrast=0.0, saturation=0.0, warmth=0.0)
     results = []
     for count, number, matrix in best:
@@ -461,11 +475,10 @@ def match_picture(info: ffmpeg.VideoInfo, settings: Settings, picture: np.ndarra
 def match_video(info: ffmpeg.VideoInfo, settings: Settings, path: str, message: Callable[[str], None] = lambda _m: None,
                 halted: Callable[[], bool] = lambda: False) -> tuple[list[tuple], list[float]]:
     """Find the scenes that a good video, such as a trailer, shares with this one. Returns the same as ``match_picture``, for each scene."""
-    if info.hdr:
-        raise SettingsError("Matching a trailer only works on standard video. This video is HDR.")
-    good = ffmpeg.probe(path)
-    if good.hdr:
-        raise SettingsError("This trailer is HDR. Use one in standard color, as its colors can be compared.")
+    shown = opened(info, settings)
+    if shown.hdr:
+        raise SettingsError(f"Matching a trailer {_STANDARD}")
+    good = ffmpeg.framed(ffmpeg.probe(path), standard=True)
 
     def share(text: str):
         def tell(done: float):
@@ -477,7 +490,6 @@ def match_video(info: ffmpeg.VideoInfo, settings: Settings, path: str, message: 
     message("Reading the trailer")
     good = trailer.without_bars(good)
     shots = trailer.shots(good, share("Reading the trailer"))
-    shown = ffmpeg.framed(info, settings.turn, settings.crop)
     places = trailer.candidates(shown, shots, good, settings.corners, settings.follow, settings.shape, share("Searching the whole video"))
     found: list[tuple[float, float, tuple]] = []
     for number, shot in enumerate(places[:trailer.TRIES]):
@@ -611,7 +623,7 @@ def process(source: str | ffmpeg.VideoInfo | list[edit.Clip], target: str | Path
     """
     clips = source if isinstance(source, list) else [edit.Clip(source, settings)]
     clips = [edit.Clip(c.info if isinstance(c.info, ffmpeg.VideoInfo) else ffmpeg.probe(c.info), c.settings) for c in clips]
-    clips = [edit.Clip(ffmpeg.framed(c.info, c.settings.turn, c.settings.crop), c.settings) for c in clips]
+    clips = [edit.Clip(opened(c.info, c.settings), c.settings) for c in clips]
     target = Path(target)
     for info, chosen in clips:
         if target.exists() and target.samefile(info.path):
@@ -670,7 +682,7 @@ def _process_parts(clips: list[edit.Clip], parts: list[edit.Clip], target: Path,
     """Make each part as a video of its own, all alike, and join them."""
     first, settings = parts[0]
     if len({info.hdr for info, _ in parts}) > 1:
-        raise SettingsError("HDR and standard videos cannot be joined.")
+        raise SettingsError("HDR and standard videos cannot be joined, unless HDR is converted to standard color.")
     leading = make_plan(first, settings)
     shared = Shared(leading.canvas, leading.output_fps, max(make_plan(info, chosen).output_bits for info, chosen in clips), first)
     plans = [make_plan(info, chosen, shared) for info, chosen in parts]
@@ -738,17 +750,24 @@ def _process_parts(clips: list[edit.Clip], parts: list[edit.Clip], target: Path,
 
 def _repair_sound(info: ffmpeg.VideoInfo, settings: Settings, folder: Path, start: float, duration: float | None, message, halted):
     repair = audio.Repair(settings.hiss, settings.hum, settings.level, settings.echo)
-    if not repair.active:
+    if not repair.active and not settings.sound:
         return
     for i in range(len(info.audio)):
-        ready, new = folder / f"sound-{i}.flac", folder / f"sound-{i}.new"
+        ready, new, swapped = folder / f"sound-{i}.flac", folder / f"sound-{i}.new", folder / f"sound-{900 + i}.new"
         if ready.exists():
             continue
+        source, stream, begin = info, i, start
         try:
-            audio.clean(info, i, repair, new, start=start, duration=duration,
-                        progress=lambda p: message(f"Cleaning audio, {int(p * 100)}%"), stop=halted)
+            if settings.sound and i == 0:
+                source, stream, begin = soundtrack.write(info, soundtrack.Soundtrack.parse(settings.sound), swapped if repair.active else new, start=start,
+                                                         duration=duration, progress=lambda p: message(f"Swapping the sound, {int(p * 100)}%"), stop=halted), 0, 0.0
+            if repair.active or source is info:
+                audio.clean(source, stream, repair, new, start=begin, duration=duration,
+                            progress=lambda p: message(f"Cleaning audio, {int(p * 100)}%"), stop=halted)
         except InterruptedError:
             raise Cancelled from None
+        finally:
+            swapped.unlink(missing_ok=True)
         new.replace(ready)
 
 
@@ -1057,7 +1076,7 @@ def preview_frame(info: ffmpeg.VideoInfo, time_: float, settings: Settings,
     model alone in ``timing``. Flicker reduction has no effect on
     a single frame, so it is not represented here.
     """
-    info = ffmpeg.framed(info, settings.turn, settings.crop)
+    info = opened(info, settings)
     plan = make_plan(info, settings)
     networks = _load(settings, plan, progress, moving=False)
     fps = float(plan.fps)
@@ -1182,7 +1201,7 @@ def default_target(source: str | Path, settings: Settings, folder: str | Path | 
     label = ("joined_" if joined else "") + ("clean" if settings.size == "1x" else settings.size)
     if settings.slow > 1:
         label += f"_slow{settings.slow}x"
-    if settings.hdr != "off":
+    if settings.hdr in hdr.PEAKS:
         label += "_hdr"
     candidate, number = folder / f"{source.stem}_{label}.{extension}", 2
     while candidate.exists() or (part := unfinished.folder_for(candidate)).exists() and not unfinished.is_from(part, source, settings):

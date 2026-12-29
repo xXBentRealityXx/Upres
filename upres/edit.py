@@ -17,7 +17,7 @@ from typing import Callable, NamedTuple
 import cv2
 import numpy as np
 
-from . import audio, color, ffmpeg
+from . import audio, color, ffmpeg, soundtrack
 
 # Settings that may differ between scenes. The others belong to the whole result.
 PER_SCENE = ("model", "ai_denoise", "original", "faces", "deblock", "ghosting", "dust", "scratches", "denoise", "flicker", "auto_color", "blacks",
@@ -116,24 +116,27 @@ def join_sound(parts: list[tuple], folder: Path, message: Callable[[str], None],
         done.append(ready)
         if ready.exists():
             continue
+        sources = _swapped(parts, folder, message, stop) if track == 0 else {}
+        parts_now = [(sources[info.path, settings.sound][0], settings, start - sources[info.path, settings.sound][1], seconds)
+                     if (info.path, settings.sound) in sources else (info, settings, start, seconds) for info, settings, start, seconds in parts]
         repaired: dict = {}      # each video is only repaired once, from its first part to its last
-        for info, settings, start, seconds in parts:
+        for info, settings, start, seconds in parts_now:
             repair = audio.Repair(settings.hiss, settings.hum, settings.level, settings.echo)
             if repair.active and track < len(info.audio):
                 a, b, _ = repaired.get((info.path, repair), (start, start + seconds, 0))
                 repaired[info.path, repair] = min(a, start), max(b, start + seconds), len(repaired)
         files = {}
         for (path, repair), (a, b, number) in repaired.items():
-            info = next(i for i, *_ in parts if i.path == path)
+            info = next(i for i, *_ in parts_now if i.path == path)
             files[path, repair] = a, audio.clean(info, track, repair, folder / f"sound-{1000 * (track + 1) + number}.new", start=a, duration=b - a,
                                                  progress=lambda p: message(f"Cleaning audio, {int(p * 100)}%"), stop=stop)
-        channels = max(audio._channels(info, track) for info in {i.path: i for i, *_ in parts if track < len(i.audio)}.values())
+        channels = max(audio._channels(info, track) for info in {i.path: i for i, *_ in parts_now if track < len(i.audio)}.values())
         raw = ["-ar", str(audio.RATE), "-ac", str(channels), "-f", "f32le"]
         writer = ffmpeg._Process(["-y", *raw, "-i", "-", "-sample_fmt", "s32", "-c:a", "flac", "-compression_level", "2", "-f", "flac", str(new)],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         try:
             position, written = 0.0, 0
-            for number, (info, settings, start, seconds) in enumerate(parts):
+            for number, (info, settings, start, seconds) in enumerate(parts_now):
                 message(f"Preparing sound, {100 * number // len(parts)}%")
                 position += seconds
                 count = round(position * audio.RATE) - written       # rounding must not add up
@@ -149,10 +152,22 @@ def join_sound(parts: list[tuple], folder: Path, message: Callable[[str], None],
                 raise ffmpeg.FFmpegError(f"Could not join the sound: {writer.error()}")
         finally:
             writer.kill()
-            for _first, file in files.values():
+            for file in [file for _first, file in files.values()] + [Path(info.path) for info, _first in sources.values()]:
                 file.unlink(missing_ok=True)
         new.replace(ready)
     return done
+
+
+def _swapped(parts: list[tuple], folder: Path, message: Callable[[str], None], stop: Callable[[], bool]) -> dict:
+    """The new sound of the videos that get one, from their first part to their last, as {(path, sound): (info, start)}."""
+    spans: dict = {}
+    for info, settings, start, seconds in parts:
+        if settings.sound and info.audio:
+            a, b, _ = spans.get((info.path, settings.sound), (start, start + seconds, info))
+            spans[info.path, settings.sound] = min(a, start), max(b, start + seconds), info
+    return {key: (soundtrack.write(info, soundtrack.Soundtrack.parse(key[1]), folder / f"sound-{900 + number}.new", start=a, duration=b - a,
+                                   progress=lambda p: message(f"Swapping the sound, {int(p * 100)}%"), stop=stop), a)
+            for number, (key, (a, b, info)) in enumerate(spans.items())}
 
 
 def _copy(writer, source, stream: int, start: float, count: int, channels: int, raw: list[str], stop: Callable[[], bool]):

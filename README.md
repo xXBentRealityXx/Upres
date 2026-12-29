@@ -174,7 +174,7 @@ video. Differences in size and black bars do not matter.
 - Save a preset to use the match for other videos from the same camera and projector.
 
 If a scene is meant to look dark, warm or hazy, lower Auto correct color for it. Color correction
-works on standard video, not HDR.
+works on standard video. For an HDR video, see [HDR](#hdr).
 
 ### Old film and tape
 
@@ -198,7 +198,9 @@ hide noise, and follows the exposure as the camera changes it. Video without gho
 A film that was filmed off a screen, or converted to 30, 50 or 60 frames per second by blending,
 is mixed in a fixed rhythm. Upres finds that rhythm from about a second of video and follows it
 through cuts and fast action, where the picture itself tells too little. It loses hold for a moment
-when frames were dropped, and when a handheld camera shakes a lot.
+when frames were dropped, and when a handheld camera shakes a lot. What a phone blended is
+recognized after a second or two of action, or 5 to 10 if the camera also shakes and changes its
+exposure. So a 3-second preview can show more ghosting than the finished video.
 
 It makes noise slightly stronger, so combine it with **Noise reduction** on grainy video. It
 cannot undo ordinary motion blur, or a shadow that always stands beside things, as in weak
@@ -220,6 +222,11 @@ back detail in areas that are plain white in the source.
 If Windows has HDR switched on for the screen that Upres is on, previews are shown in HDR as well.
 On other screens they show standard colors. On a screen without HDR the exported file can look
 dull and grey, so keep a standard version as well. H.264 cannot hold HDR.
+
+**HDR recordings**, as many phones make them, normally stay HDR. **Convert to standard color**, in
+the same place, turns them into ordinary video first. That is needed for everything that corrects
+color, and Upres does it by itself when you set up a filmed screen or match colors. The brightest
+highlights become plain white. A trailer in HDR works too: it is always converted for comparing.
 
 ### Faces
 
@@ -275,6 +282,14 @@ New frames are never invented across a cut. Fast motion behind thin objects can 
 - **Reduce room echo** is for sound recorded from across a room.
 - **Even out volume** raises quiet passages.
 
+**Use a better sound recording** is for a filmed film or concert, for example. It takes the sound from
+another file: a video or a sound file with a cleaner recording of the same thing. Upres listens to
+both, finds where they match and puts the good one in its place, also if your recording starts in
+the middle, was paused, or runs slightly faster or slower. Where the other file has nothing that
+fits, your own sound stays. If the two do not belong together, it says so and changes nothing.
+Files with several languages are tried one by one. Repairs are switched off, as they are meant
+for the old sound. The new sound has at most two channels. Check it with **Listen**.
+
 Sound you do not repair is copied without re-encoding when the format allows it.
 
 ### Updates
@@ -305,6 +320,9 @@ cd $env:LOCALAPPDATA\Programs\Upres
 .\upres-cli run film.mp4 --corners auto --screen-color 1 --banding 0.6 --ghosting --echo 0.3 --auto     filmed off a screen
 .\upres-cli run film.mp4 --match frame.png@1:23        colors from a good picture of that moment
 .\upres-cli run film.mp4 --match-trailer trailer.mp4     colors from all scenes they share
+.\upres-cli run film.mp4 --sound film.m4a                 a better recording of the same sound
+.\upres-cli run phone.mov --hdr standard --auto-color 0.6 an HDR recording in standard color
+.\upres-cli bench --only reading                          processor or graphics card for reading 4K
 .\upres-cli run reel.mov --dust 0.6 --scratches 0.5 --size 1080p      old film
 .\upres-cli run camera.mp4 --ghosting --size 1080p         trails and double images
 .\upres-cli run film.mkv --keep 0:10-1:25 --keep 3:00-4:10 --crop auto
@@ -333,6 +351,7 @@ minutes, which are joined at the end without encoding them again.
 - `screen.py`: finds, flattens and follows a filmed screen, and evens out flicker
 - `match.py`: matches the colors to a good picture
 - `trailer.py`: finds the scenes that a trailer shares with a video
+- `soundtrack.py`: finds and swaps in a better recording of the sound
 - `smear.py`: undoes how phones blend each frame with the one before
 - `screenlight.py`: gives a filmed screen its blacks and colors back
 - `rhythm.py`: finds out how a film was mixed when it was filmed or converted
@@ -347,7 +366,7 @@ minutes, which are joined at the end without encoding them again.
 - `edit.py`: parts, scenes, black bars and joining
 - `updates.py`: checks and prepares new versions
 - `film.py`: dust, dropouts and scratches
-- `hdr.py`: standard video to HDR10
+- `hdr.py`: standard video to HDR10, and HDR to standard
 - `color.py`: color correction
 - `pipeline.py`: settings, threading, previews
 - `ffmpeg.py`, `analyze.py`: decoding, encoding, detecting defects
@@ -363,7 +382,7 @@ Tests: `pip install pytest`, then `python -m pytest`.
 
 - HDR10 color is kept, but HDR10 mastering metadata and Dolby Vision layers are not.
 - Video with a variable frame rate becomes constant frame rate.
-- Color correction and face restoration are for standard video, not HDR.
+- Color correction and face restoration are for standard video. Convert HDR first.
 - Stabilizing cannot undo blur from camera shake, or the wobble of rolling shutter.
 
 ## Credits

@@ -105,7 +105,7 @@ body:not(.basic) .folded > :not(legend), body:not(.basic) .folded > legend > .li
 .views button[aria-pressed=true] { background: #454545; color: var(--text); }
 .basic .for-advanced, body:not(.basic) .for-basic, body:not(.basic) :is(#kinds, #also) { display: none !important; }
 .basic .settings > fieldset:not([data-basic]), .basic fieldset[data-basic] > :not([data-basic]), .basic #screen-body > :not([data-basic]),
-.basic:not(.filmed) [data-basic=filmed], .basic:not(.framed) [data-basic=framed], .basic:not(.matching) [data-basic=matching] { display: none !important; }
+.basic:not(.filmed) [data-basic=filmed], .basic:not(.framed) [data-basic=framed], .basic:not(.matching) [data-basic=matching], .basic:not(.bright) [data-basic=bright] { display: none !important; }
 .basic:not(.parted) :is(#split, #leave-out, #find-scenes) { display: none; }
 .basic .settings :is(#enhance, #cleanup, #color, #motion) { border-bottom: 0; padding-bottom: 0; }
 .basic .settings :is(#cleanup, #color, #motion, #sound) { padding-top: 10px; }

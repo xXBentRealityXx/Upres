@@ -375,7 +375,7 @@ def test_updates_need_the_windows_program(call, tmp_path):
 def test_every_setting_has_one_control():
     page = (Path(server.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
     controls = re.findall(r'<(?:input|select)[^>]*\sname="(\w+)"', page) + re.findall(r'data-slider="(\w+)"', page)
-    elsewhere = {"corners", "start", "end", "device", "tile", "turn", "crop", "parts"}            # set on the picture, the timeline or by the program
+    elsewhere = {"corners", "start", "end", "device", "tile", "turn", "crop", "parts", "sound"}   # set on the picture, the timeline or by the program
     assert len(controls) == len(set(controls)) and set(controls) == {f.name for f in dataclasses.fields(Settings)} - elsewhere
     ids = re.findall(r'\sid="([\w-]+)"', page)
     assert len(ids) == len(set(ids))

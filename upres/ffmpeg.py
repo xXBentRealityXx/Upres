@@ -6,6 +6,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import itertools
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -20,7 +22,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import components, hdr
+from . import __version__, components, hdr
 
 
 class FFmpegError(RuntimeError):
@@ -41,9 +43,9 @@ def tool(name: str) -> str:
         "Ubuntu: sudo apt install ffmpeg) and start Upres again.")
 
 
-def run(args: list[str], *, binary: bool = False, tool_name: str = "ffmpeg", timeout: float | None = None):
+def run(args: list[str], *, binary: bool = False, tool_name: str = "ffmpeg", timeout: float | None = None, cwd: Path | None = None):
     process = subprocess.run([tool(tool_name), "-hide_banner", *args], capture_output=True,
-                             stdin=subprocess.DEVNULL, timeout=timeout, **components.NO_WINDOW)
+                             stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, **components.NO_WINDOW)
     if process.returncode:
         raise FFmpegError(_last_lines(process.stderr.decode(errors="replace")))
     out = process.stdout if binary else process.stdout.decode(errors="replace")
@@ -79,6 +81,7 @@ class VideoInfo:
     color_transfer: str
     audio: tuple[str, ...]
     subtitles: tuple[str, ...]
+    tone: str = ""          # the kind of HDR that it is in the file, if it is read as standard video
     frame: "Frame | None" = None    # how the picture was turned and cropped; the sizes above are those afterwards
 
     @property
@@ -94,6 +97,8 @@ class VideoInfo:
         """The YUV matrix to decode with, guessing from size when the file does not say."""
         if self.color_space not in ("", "unknown", "reserved"):
             return ""  # FFmpeg reads the tag itself
+        if self.hdr or self.tone:
+            return "bt2020"
         return "bt709" if min(self.width, self.height) >= 720 else "smpte170m"
 
 
@@ -115,9 +120,33 @@ class Frame:
         return np.rot90(picture, -self.turn // 90)[top:top + height, left:left + width]
 
 
-def framed(info: VideoInfo, turn: int = 0, crop: str = "") -> VideoInfo:
-    """The video turned clockwise and then cropped to ``crop``: left, top, right and bottom as parts of 1."""
+def _tables() -> Path:
+    """The folder with the tables that ``_flattened`` uses. FFmpeg runs in it, as the name of the folder may hold
+    characters that mean something in a filter."""
+    folder = components.data_dir() / "tables"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _flattened(info: VideoInfo) -> list[str]:
+    """Filters that turn HDR into standard colors, for a video that is read that way."""
+    if not info.tone:
+        return []
+    hybrid = info.tone == "arib-std-b67"
+    table = _tables() / f"standard-{__version__}-{'hlg' if hybrid else 'pq'}.cube"
+    if not table.exists():
+        components.write_safely(table, hdr.flat_table(hybrid))
+    return ["format=gbrp16le", f"lut3d=file={table.name}:interp=tetrahedral"]
+
+
+def framed(info: VideoInfo, turn: int = 0, crop: str = "", standard: bool = False) -> VideoInfo:
+    """The video turned clockwise and then cropped to ``crop``: left, top, right and bottom as parts of 1.
+
+    With ``standard``, the colors of HDR video are turned into those of ordinary video whenever it is read.
+    """
     info = plain(info)
+    if standard and info.hdr:
+        info = dataclasses.replace(info, tone=info.color_transfer, color_transfer="bt709", color_primaries="bt709")
     if not turn and not crop:
         return info
     width, height, shown_width, shown_height = info.width, info.height, info.display_width, info.display_height
@@ -197,9 +226,10 @@ def still(info: VideoInfo, time: float, max_height: int = 1080) -> bytes:
     width = round(info.display_width * height / info.display_height)
     matrix = f":in_color_matrix={info.matrix}" if info.matrix else ""
     shape = "".join(f + "," for f in info.frame.filters()) if info.frame else ""
-    out, _ = run(["-v", "error", "-ss", f"{max(0, time):.4f}", "-i", info.path, "-map", "0:V:0",
-                  "-frames:v", "1", "-vf", f"{shape}scale={width}:{height}{matrix}:out_range=pc,format=yuvj444p",
-                  "-q:v", "2", "-f", "mjpeg", "-"], binary=True, timeout=60)
+    flat = "".join(f + "," for f in _flattened(info))
+    out, _ = run(["-v", "error", "-ss", f"{max(0, time):.4f}", "-i", os.path.abspath(info.path), "-map", "0:V:0",
+                  "-frames:v", "1", "-vf", f"{shape}scale={width}:{height}{matrix}:out_range=pc,{flat}scale=out_color_matrix=bt601:out_range=pc,format=yuvj444p",
+                  "-q:v", "2", "-f", "mjpeg", "-"], binary=True, timeout=60, cwd=_tables() if flat else None)
     return out
 
 
@@ -286,6 +316,52 @@ def key_frames_every(info: VideoInfo) -> float:
 _SEEKABLE = {".mp4", ".m4v", ".mov", ".mkv", ".webm"}
 
 
+# Graphics cards decode H.264, H.265 and AV1 with a part made for it, tried in this order.
+_CARDS = {"win32": ("cuda", "d3d11va"), "darwin": ("videotoolbox",)}.get(sys.platform, ("cuda", "vaapi"))
+_LARGE = 1800 * 3840 * 2160             # pixels to read before it is worth finding out: a minute of 4K at 30 frames per second
+_found: dict[tuple, str] = {}
+_finding = threading.Lock()
+
+
+def compare_reading(info: VideoInfo, frames: int = 45) -> dict[str, float]:
+    """Frames per second when a video is watched in a small size, by the processor ("") and by each kind of
+    graphics card that gives the same pictures."""
+    start, right, rates = max(0.0, info.duration / 2 - 1), None, {}
+    for card in ("", *_CARDS):
+        decoder = Decoder(info, Cleanup(), start=start, duration=(frames + 1) / float(info.fps), small_width=min(320, info.width), card=card)
+        try:
+            pictures, began = [], 0.0
+            for picture in decoder:
+                began = began or time.perf_counter()        # without starting up, which is over soon
+                pictures.append(picture)
+            took = time.perf_counter() - began
+        except FFmpegError:
+            pictures = []
+        finally:
+            decoder.close()
+        if len(pictures) < 8 or decoder.gave_up:
+            continue
+        if right is None:
+            if card:
+                break
+            right = pictures
+        elif len(pictures) != len(right) or any(np.abs(a.astype(np.int16) - b).max() > 4 for a, b in zip(pictures, right)):
+            continue
+        rates[card] = (len(pictures) - 1) / max(took, 1e-6)
+    return rates
+
+
+def _best_card(info: VideoInfo) -> str:
+    """The graphics card's decoder if it is clearly faster for videos like this one, or nothing."""
+    kind = info.codec, info.bits, info.width, info.height
+    with _finding:
+        if kind not in _found:
+            rates = compare_reading(plain(info))
+            best = max(rates, key=rates.get, default="")
+            _found[kind] = best if best and rates[best] > 1.2 * rates[""] else ""
+        return _found[kind]
+
+
 class Decoder:
     """Iterates over a video as RGB arrays at a constant frame rate."""
 
@@ -293,12 +369,18 @@ class Decoder:
 
     def __init__(self, info: VideoInfo, cleanup: Cleanup, *, bits: int = 8,
                  start: float = 0.0, duration: float | None = None, first: int = 0, grey_width: int = 0,
-                 small_width: int = 0, rarely: bool | None = None):
+                 small_width: int = 0, rarely: bool | None = None, card: str | None = None):
         """``first`` leaves out that many frames, and gives exactly the frames that would have followed.
 
         ``grey_width`` and ``small_width`` ask for small 8-bit greyscale or RGB copies instead.
         With ``rarely``, there are only ``RARELY`` frames per second. If it is True, they are key frames, which is a lot faster.
+        ``card`` is the graphics card's decoder to use, or empty for the processor. Without it, small copies of long
+        videos are read in the way that is faster, and all else by the processor, as the rest of the work takes longer.
         """
+        if card is None:
+            seconds = duration if duration is not None else info.duration - start
+            large = seconds * float(info.fps) * plain(info).width * plain(info).height >= _LARGE
+            card = _best_card(info) if large and (grey_width or small_width) and not rarely and not cleanup.filters() else ""
         self.shape = (info.height, info.width, 3)
         if grey_width:
             self.shape = (max(32, round(info.height * grey_width / info.width)), grey_width)
@@ -327,16 +409,33 @@ class Decoder:
         elif small_width:
             self.shape = (max(32, round(info.height * small_width / info.width)), small_width, 3)
             filters[-2:] = [f"scale={small_width}:{self.shape[0]}:{matrix}out_range=pc:flags=area", "format=rgb24"]
+        flat = _flattened(info)
+        filters[-1:-1] = flat
         if rarely is not None:
             filters = [f"fps={self.RARELY}:start_time=0:round=near" if f.startswith("fps=") else f for f in filters]
+        self.gave_up = self._closed = False
         args = ["-skip_frame", "nokey"] if rarely else []
         args += ["-ss", f"{start:.6f}"] if start > 0 else []
         if duration is not None:
             args += ["-t", f"{duration:.6f}"]
-        self._ffmpeg = _Process([*args, "-i", info.path, "-map", "0:V:0", "-vf", ",".join(filters),
-                                 "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self._start = lambda first: _Process([*first, *args, "-i", os.path.abspath(info.path), "-map", "0:V:0", "-vf", ",".join(filters),
+                                              "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, cwd=_tables() if flat else None)
+        self._card = card
+        self._ffmpeg = self._start(["-xerror", "-hwaccel", card] if card else [])
 
     def __iter__(self):
+        count = 0
+        for frame in self._read():
+            count += 1
+            yield frame
+        if self._card and self._ffmpeg.process.wait() and not self._closed:
+            # The graphics card could not go on, for example because of damage in the file. The processor can.
+            self.gave_up, self._card = True, ""
+            self._ffmpeg.kill()
+            self._ffmpeg = self._start([])
+            yield from itertools.islice(self._read(), count, None)
+
+    def _read(self):
         size = int(np.prod(self.shape)) * self.dtype.itemsize
         stream = self._ffmpeg.process.stdout
         produced = False
@@ -350,10 +449,11 @@ class Decoder:
             produced = True
             yield buffer.view(self.dtype).reshape(self.shape)
         code = self._ffmpeg.process.wait()
-        if code and not produced:
+        if code and not produced and not self._card:
             raise FFmpegError(f"Could not read the video: {self._ffmpeg.error()}")
 
     def close(self):
+        self._closed = True
         self._ffmpeg.kill()
 
 

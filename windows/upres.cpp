@@ -215,17 +215,16 @@ static wstring pathOf(IShellItem* item) {
     return SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &text)) ? take(text) : L"";
 }
 
-// Windows' own dialog for videos, one per line, for a folder or for an update. Empty when cancelled.
-static wstring choose(bool folders, const wchar_t* title, const wstring& start, bool update = false) {
+// Windows' own dialog for videos, one per line, for a folder, or for one file of another ``kind``. Empty when cancelled.
+static wstring choose(bool folders, const wchar_t* title, const wstring& start, const COMDLG_FILTERSPEC* kind = nullptr) {
     IFileOpenDialog* dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dialog)))) return L"";
     DWORD options;
     dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST | (update ? 0 : FOS_ALLOWMULTISELECT)));
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST | (kind ? 0 : FOS_ALLOWMULTISELECT)));
     dialog->SetTitle(title);
-    if (update) {
-        const COMDLG_FILTERSPEC types[] = {{L"Upres installer", L"Upres-Setup*.zip;Upres-Setup*.exe"}};
-        dialog->SetFileTypes(1, types);
+    if (kind) {
+        dialog->SetFileTypes(1, kind);
     } else if (!folders) {
         const COMDLG_FILTERSPEC types[] = {{L"Videos", VIDEO_PATTERNS}, {L"All files", L"*.*"}};
         dialog->SetFileTypes(2, types);
@@ -275,8 +274,13 @@ static void onRequest(const wstring& text) {
         wstring path = choose(true, L"Choose where to save", value);
         if (!path.empty()) tellPage(L"{\"folder\":" + quoted(path) + L"}");
     } else if (kind == L"update") {
-        wstring path = choose(false, L"Choose an update", L"", true);
+        const COMDLG_FILTERSPEC installer = {L"Upres installer", L"Upres-Setup*.zip;Upres-Setup*.exe"};
+        wstring path = choose(false, L"Choose an update", L"", &installer);
         if (!path.empty()) tellPage(L"{\"update\":" + quoted(path) + L"}");
+    } else if (kind == L"sound" || kind == L"droppedsound") {
+        const COMDLG_FILTERSPEC sounds = {L"Sound and videos", SOUND_PATTERNS};
+        wstring path = kind == L"sound" ? choose(false, L"Choose a better recording of the same sound", value, &sounds) : value.substr(0, value.find(L'\n'));
+        if (!path.empty()) tellPage(L"{\"sound\":" + quoted(path) + L"}");
     } else if (kind == L"dropped") {
         openFiles(value);
     } else if (kind == L"busy") {
@@ -325,10 +329,10 @@ static void onMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* 
     LPWSTR raw = nullptr;
     if (FAILED(args->TryGetWebMessageAsString(&raw))) return;
     wstring text = take(raw);
-    if (text == L"drop") {
-        text = droppedFiles(args);
-        if (text.empty()) return;
-        text = L"dropped " + text;
+    if (text == L"drop" || text == L"dropsound") {
+        wstring files = droppedFiles(args);
+        if (files.empty()) return;
+        text = (text == L"drop" ? L"dropped " : L"droppedsound ") + files;
     }
     // Dialogs must not run inside a WebView2 callback, so handle it from the message loop.
     PostMessageW(window, kRequest, 0, (LPARAM) new wstring(text));

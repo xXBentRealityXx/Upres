@@ -5,6 +5,7 @@ import threading
 import time
 from fractions import Fraction
 
+import cv2
 import numpy as np
 import pytest
 
@@ -243,3 +244,59 @@ def test_pictures_to_watch_come_with_their_original(make, tmp_path, changes):
     for picture, before, time in seen:
         assert where(picture) == pytest.approx(where(before), abs=3)
         assert where(before) == pytest.approx(time * 25 * 8 + 11.5, abs=9)
+
+
+# --- Reading with the graphics card ---
+
+@pytest.fixture
+def cards(monkeypatch):
+    """Pretend that there is a graphics card. FFmpeg takes "none" as one, and then uses the processor."""
+    def use(*names):
+        monkeypatch.setattr(ffmpeg, "_CARDS", names)
+        monkeypatch.setattr(ffmpeg, "_found", {})
+        monkeypatch.setattr(ffmpeg, "_LARGE", 0)
+    return use
+
+
+def test_a_graphics_card_is_used_only_if_it_works_and_is_faster(make, cards, monkeypatch):
+    info = ffmpeg.probe(make("watch.mp4", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p"))
+    right = list(ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80))
+    cards("no-such-card", "none")
+    assert set(ffmpeg.compare_reading(info)) == {"", "none"}
+
+    for speed, chosen in ((3.0, "none"), (1.1, "")):
+        cards("none")
+        monkeypatch.setattr(ffmpeg, "compare_reading", lambda _info: {"": 100.0, "none": 100.0 * speed})
+        watched = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80)
+        assert watched._card == chosen
+        assert np.array_equal(list(watched), right) and not watched.gave_up
+        assert ffmpeg.Decoder(info, ffmpeg.Cleanup())._card == ""         # full pictures
+
+
+def test_the_processor_takes_over_from_a_graphics_card(make, monkeypatch):
+    info = ffmpeg.probe(make("watch.mp4", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p"))
+    right = list(ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80))
+    missing = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80, card="no-such-card")
+    assert np.array_equal(list(missing), right) and missing.gave_up
+
+    broken = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80, card="none")
+    seen = []
+    for number, frame in enumerate(broken):
+        seen.append(frame)
+        if number == 30:       # it fails in the middle
+            broken._ffmpeg.process.kill()
+    assert np.array_equal(seen, right) and broken.gave_up
+
+    closed = ffmpeg.Decoder(info, ffmpeg.Cleanup(), small_width=80, card="none")
+    frames = iter(closed)
+    next(frames)
+    closed.close()
+    assert len(list(frames)) < 100 and not closed.gave_up
+
+
+def test_pictures_for_scrubbing_have_the_right_colors(make):
+    clip = make("hd.mp4", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=0.2", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv444p",
+                "-c:v", "libx264", "-crf", "4", "-colorspace", "bt709")
+    info = ffmpeg.probe(clip)
+    picture = cv2.imdecode(np.frombuffer(ffmpeg.still(info, 0), np.uint8), cv2.IMREAD_COLOR)[..., ::-1].astype(float)
+    assert np.abs(picture - next(iter(ffmpeg.Decoder(info, ffmpeg.Cleanup())))).mean() < 3

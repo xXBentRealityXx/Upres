@@ -75,7 +75,8 @@ def size(url: str) -> int:
 
 def add_python() -> dict:
     """Python, the small packages and Upres itself. Returns what is left for the first start to download."""
-    base = resolve("numpy>=2.0", "opencv-python-headless>=5.1", "onnx>=1.17", "flatbuffers", "packaging", "certifi")
+    # Newer versions of NumPy wait until somebody has tried them on Windows.
+    base = resolve("numpy>=2.0,<2.6", "opencv-python-headless>=5.1", "onnx>=1.17", "flatbuffers", "packaging", "certifi")
     pins = [Path(b["url"]).name.split("-")[0].replace("_", "-") + "==" + Path(b["url"]).name.split("-")[1] for b in base]
     bundled = {b["name"] for b in base}
     components = {}
@@ -135,7 +136,9 @@ def program() -> None:
     sys.path.insert(0, str(ROOT))
     source = (ROOT / "upres/batch.py").read_text()
     extensions = sorted(re.findall(r'"(\.\w+)"', source[source.index("VIDEO_EXTENSIONS"):source.index("LIMIT")]))
-    (include / "patterns.h").write_text(f'#define VIDEO_PATTERNS L"{";".join("*" + e for e in extensions)}"\n')
+    sounds = [".m4a", ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus", ".wma", ".ac3", ".eac3", ".dts", ".mka"]
+    (include / "patterns.h").write_text("".join(f'#define {name}_PATTERNS L"{";".join("*" + e for e in chosen)}"\n'
+                                                for name, chosen in (("VIDEO", extensions), ("SOUND", sounds + extensions))))
     (BUILD / "types.nsh").write_text("".join(f'WriteRegStr HKCU "${{OPENWITH}}\\SupportedTypes" "{e}" ""\n' for e in extensions))
     loader = sdk / "build/native/x64/WebView2Loader.dll"
     for name in ("upres.rc", "upres.manifest"):

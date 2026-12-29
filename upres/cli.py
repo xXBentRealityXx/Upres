@@ -76,6 +76,8 @@ def build_parser(only_given: bool = False) -> argparse.ArgumentParser:
     run.add_argument("--hum", action="store_true", help="remove mains hum from the sound")
     run.add_argument("--level", type=_strength, default=0.0, help="even out quiet and loud passages")
     run.add_argument("--echo", type=_strength, default=0.0, help="reduce the sound of the room")
+    run.add_argument("--sound", metavar="FILE", default="", help="use the sound of this file instead: a better recording of the same sound, "
+                     "or the film itself. It is lined up by itself")
     run.add_argument("--corners", default="", help="straighten a filmed screen: 'auto', or x,y of its four corners "
                      "clockwise from the top left, as fractions of the picture")
     run.add_argument("--shape", default="auto", help="proportions of that screen: auto, 4:3, 16:9, 1.85:1, 2:1, 2.39:1")
@@ -94,8 +96,8 @@ def build_parser(only_given: bool = False) -> argparse.ArgumentParser:
     run.add_argument("--codec", default="h265", choices=["h265", "h264", "av1", "prores", "ffv1"])
     run.add_argument("--quality", default="high", choices=["best", "high", "smaller"])
     run.add_argument("--depth", default="auto", choices=["auto", "8", "10"])
-    run.add_argument("--hdr", default="off", choices=["off", "400", "600", "1000"],
-                     help="turn standard video into HDR10 with highlights up to this many nits")
+    run.add_argument("--hdr", default="off", choices=["off", "standard", "400", "600", "1000"],
+                     help="turn standard video into HDR10 with highlights up to this many nits, or HDR video into standard")
     run.add_argument("--software", action="store_true", help="do not use the GPU's video encoder")
     run.add_argument("--device", default="auto", help="auto, cuda, directml, coreml or cpu")
     run.add_argument("--tile", type=int, default=0, help="tile size in pixels, 0 for automatic")
@@ -216,14 +218,35 @@ def _bench(args) -> int:
     measure("fps", interpolate)
     measure("faces", restore)
     measure("lines", rebuild_lines)
+    if not args.only or "reading" in args.only:
+        _bench_reading()
     print("fps draws new frames, faces is per face, and lines rebuilds interlaced 720 x 576 video.")
     if full:
         print("Video memory is nearly full, which makes everything slower. Close other programs that use the GPU.")
     return 0
 
 
+def _bench_reading():
+    """How fast 4K video is read, by the processor and by the graphics card."""
+    import tempfile
+
+    from . import ffmpeg
+
+    with tempfile.TemporaryDirectory(prefix="upres-") as folder:
+        clip = Path(folder) / "4k.mp4"
+        try:
+            encoder = ffmpeg.choose_encoder(ffmpeg.CODECS["h265"], True)
+            ffmpeg.run(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=6,noise=alls=10:allf=t,format=yuv420p10le", "-c:v", encoder,
+                        "-b:v", "50M", *(["-preset", "ultrafast", "-pix_fmt", "yuv420p10le"] if encoder == "libx265" else ["-pix_fmt", "p010le"]), str(clip)])
+            rates = ffmpeg.compare_reading(ffmpeg.probe(str(clip)), 90)
+        except (ffmpeg.FFmpegError, ValueError) as e:
+            return print(f"  reading 4K        failed: {e}")
+    print("  reading 4K        " + ", ".join(f"{card or 'processor'} {rate:.0f} fps" for card, rate in rates.items())
+          + ("" if len(rates) > 1 else ", no graphics card could do it"), flush=True)
+
+
 def _run(args, argv: list[str] | None) -> int:
-    from . import batch, edit, ffmpeg, match, pipeline, presets, screen
+    from . import batch, edit, ffmpeg, match, pipeline, presets, screen, soundtrack
     from .analyze import analyze
 
     output = Path(args.output) if args.output else None
@@ -243,7 +266,8 @@ def _run(args, argv: list[str] | None) -> int:
     options = {name: getattr(args, name) for name in names} | {"hardware": not args.software}
     if preset:
         given = vars(build_parser(only_given=True).parse_args(argv))
-        options |= {k: v for k, v in preset["settings"].items() if k not in given and not (k == "hardware" and args.software)}
+        options |= {k: v for k, v in preset["settings"].items() if k not in given and not (k == "hardware" and args.software)
+                    and not (args.sound and k in ("hiss", "hum", "echo", "level"))}     # they are meant for the old sound
         if preset["screen"] and not args.corners:
             args.corners = "auto"
     try:
@@ -286,9 +310,11 @@ def _run(args, argv: list[str] | None) -> int:
         try:
             original = ffmpeg.probe(source)
             chosen = dict(options)
+            if original.hdr and (args.screen_color or args.match or args.match_trailer or preset and preset["settings"].get("screen_color")):
+                chosen["hdr"] = "standard"      # not possible otherwise
             if chosen["crop"] == "auto":
-                chosen["crop"] = edit.find_bars(ffmpeg.framed(original, chosen["turn"]))
-            info = ffmpeg.framed(original, chosen["turn"], chosen["crop"])
+                chosen["crop"] = edit.find_bars(ffmpeg.framed(original, chosen["turn"], standard=chosen["hdr"] == "standard"))
+            info = ffmpeg.framed(original, chosen["turn"], chosen["crop"], chosen["hdr"] == "standard")
             if args.corners == "auto":
                 marks = screen.find(info, args.start or info.duration / 3)
                 if not marks:
@@ -300,6 +326,10 @@ def _run(args, argv: list[str] | None) -> int:
                 print(f"{Path(source).name}: {', '.join(result['findings'])}")
                 chosen |= {k: v for k, v in result["settings"].items() if k != "size"}
             settings = pipeline.Settings.parse(chosen)
+            if args.sound:
+                track = soundtrack.find(original, str(Path(args.sound).resolve()))
+                print(f"{Path(source).name}: the other sound fits {sum(p.end - p.start for p in track.pieces):.0f} of {original.duration:.0f} s")
+                settings = pipeline.Settings.parse(dataclasses.asdict(settings) | {"sound": str(track)})
             if args.match and args.match_trailer:
                 raise pipeline.SettingsError("Use either --match or --match-trailer")
             if args.match:

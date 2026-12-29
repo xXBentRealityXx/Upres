@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import __version__, audio, batch, components, edit, engine, ffmpeg, hdr, match, models, own_models, pipeline, presets, screen, unfinished, updates
+from . import __version__, audio, batch, components, edit, engine, ffmpeg, hdr, match, models, own_models, pipeline, presets, screen, soundtrack, unfinished, updates
 from .analyze import analyze
 from .batch import VIDEO_EXTENSIONS
 from .pipeline import Cancelled, Paused, Progress, Settings, SettingsError
@@ -131,8 +131,9 @@ class Job:
         if self.cancel.is_set():
             raise Cancelled
         original = ffmpeg.probe(path)
-        info = ffmpeg.framed(original, settings.turn, settings.crop)
-        changes: dict = {}
+        # The colors of a filmed screen can only be repaired in standard video.
+        changes: dict = {"hdr": "standard"} if original.hdr and (self.find_screen or settings.screen_color or settings.match) else {}
+        info = pipeline.opened(original, dataclasses.replace(settings, **changes))
         if info.hdr:
             changes |= dict.fromkeys(STANDARD_ONLY, 0.0) | {"hdr": "off", "match": ""}
         if self.find_screen:
@@ -153,7 +154,7 @@ class Job:
 
 
 # What is done to one video, rather than to all that are exported together.
-EDITS = ("turn", "crop", "start", "end", "parts")
+EDITS = ("turn", "crop", "start", "end", "parts", "sound")
 
 # Not possible for HDR video.
 STANDARD_ONLY = ("auto_color", "blacks", "reds", "brightness", "contrast", "saturation", "warmth", "faces", "banding", "screen_color", "match", "edges")
@@ -285,12 +286,12 @@ class App:
         except KeyError:
             raise NotFound("This video is no longer open. Open it again.") from None
 
-    def framed(self, id_: str, turn: int, crop: str) -> ffmpeg.VideoInfo:
-        return ffmpeg.framed(self.find(id_), turn, crop)
+    def framed(self, id_: str, turn: int, crop: str, standard: bool = False) -> ffmpeg.VideoInfo:
+        return ffmpeg.framed(self.find(id_), turn, crop, standard)
 
-    def screen(self, id_: str, position: float, corners: str, shape: str, turn: int = 0, crop: str = "") -> dict:
+    def screen(self, id_: str, position: float, corners: str, shape: str, turn: int = 0, crop: str = "", standard: bool = False) -> dict:
         """Find a filmed screen, or check corners placed by hand. Also says how large it is when flattened."""
-        info, found = self.framed(id_, turn, crop), True
+        info, found = self.framed(id_, turn, crop, standard), True
         if corners:
             try:
                 marks = screen.Marks.parse(corners)
@@ -317,7 +318,7 @@ class App:
         If they were ``filmed`` off a screen, it is looked for in every video that has no ``corners``.
         ``edits`` holds what is cut, cropped and turned in each video. With ``join`` they become one.
         """
-        plain = settings | {"corners": "", "start": 0.0, "end": 0.0, "parts": "", "turn": 0, "crop": ""}
+        plain = settings | {"corners": "", "start": 0.0, "end": 0.0, "parts": "", "turn": 0, "crop": "", "sound": ""}
         own = {path: {k: v for k, v in dict(changes).items() if k in EDITS} for path, changes in (edits or {}).items()}
         each = [(path, Settings.parse(plain | own.get(path, {}) | {"corners": corners.get(path, "") if filmed else ""})) for path in paths]
         if join:
@@ -456,7 +457,7 @@ class App:
                 self.previews[kind].cancel.set()
             preview = self.previews[kind] = Preview(f"p{next(self.ids)}")
         work = self._listen if sound else self._preview
-        if hdr and (hdr not in ("av1", "h265") or settings.hdr == "off" and not info.hdr):
+        if hdr and (hdr not in ("av1", "h265") or settings.hdr not in pipeline.hdr.PEAKS and not pipeline.opened(info, settings).hdr):
             hdr = ""
         more = () if sound else (hdr,)
         threading.Thread(target=self._guard, args=(work, preview, info, settings, position, seconds, *more),
@@ -522,6 +523,26 @@ class App:
                 raise Cancelled
         if "before" not in preview.files:
             raise SettingsError(preview.models[0]["error"])
+
+    def find_sound(self, media: str, path: str) -> Preview:
+        """Line up a better recording of the same sound with a video."""
+        info, path = self.find(media), str(Path(path).expanduser().resolve())
+        if not Path(path).is_file():
+            raise SettingsError(f"File not found: {path}")
+        with self.lock:
+            if "scenes" in self.previews:
+                self.previews["scenes"].cancel.set()
+            preview = self.previews["scenes"] = Preview(f"p{next(self.ids)}")
+
+        def look(preview: Preview):
+            try:
+                track = soundtrack.find(info, path, lambda m: setattr(preview, "message", m), preview.cancel.is_set)
+            except InterruptedError:
+                raise Cancelled from None
+            preview.found = {"sound": str(track), "name": Path(path).name, "covers": round(sum(p.end - p.start for p in track.pieces), 1)}
+
+        threading.Thread(target=self._guard, args=(look, preview), daemon=True).start()
+        return preview
 
     def match(self, media: str, path: str, settings: Settings, position: float, more: bool) -> Preview:
         """Match the colors to a good picture. With ``more``, those that were matched before count as well."""
@@ -589,14 +610,19 @@ class App:
         start = max(0.0, min(position, info.duration - seconds))
         chosen = audio.Repair(settings.hiss, settings.hum, settings.level, settings.echo)
         for name, repair in (("before", audio.Repair()), ("after", chosen)):
-            target = self.scratch / f"{preview.id}-{name}.flac"
+            target, swapped = self.scratch / f"{preview.id}-{name}.flac", self.scratch / f"{preview.id}-other.flac"
             try:
-                audio.clean(info, 0, repair, target, start=start, duration=seconds, stop=preview.cancel.is_set)
+                source, begin = info, start
+                if settings.sound and name == "after":
+                    source, begin = soundtrack.write(info, soundtrack.Soundtrack.parse(settings.sound), swapped, start=start,
+                                                     duration=min(seconds, info.duration - start), stop=preview.cancel.is_set), 0.0
+                audio.clean(source, 0, repair, target, start=begin, duration=seconds, stop=preview.cancel.is_set)
                 preview.files[name] = ("audio/flac", target.read_bytes())
             except InterruptedError:
                 raise Cancelled from None
             finally:
                 target.unlink(missing_ok=True)
+                swapped.unlink(missing_ok=True)
 
     def _preview(self, preview: Preview, info, settings: Settings, position: float, seconds: float, codec: str = ""):
         peak = hdr.PEAKS.get(settings.hdr, hdr.PAPER)
@@ -783,7 +809,7 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "browse"]:
                 self._json(browse(query.get("path", "")))
             case ["api", "still"]:
-                info = self.app.framed(query["id"], int(query.get("turn", 0)), query.get("crop", ""))
+                info = self.app.framed(query["id"], int(query.get("turn", 0)), query.get("crop", ""), query.get("standard") == "1")
                 self._send(ffmpeg.still(info, float(query["t"])), "image/jpeg")
             case ["api", "preview", id_, *rest]:
                 preview = next((p for p in list(self.app.previews.values()) if p.id == id_), None)
@@ -827,6 +853,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "match", "trailer"]:
             return self._json(self._upload(query["name"], lambda path: app.match_trailer(
                 query["id"], path, Settings.parse(json.loads(query["settings"])), float(query["time"])).view(), limit=match.LARGEST_VIDEO))
+        if parts == ["api", "sound", "upload"]:
+            return self._json(self._upload(query["name"], lambda path: app.find_sound(query["id"], path).view()))
         if parts == ["api", "models", "add"]:
             return self._json(self._upload(query["name"], self._add_model, keep=False, limit=own_models.LARGEST))
         data = self._body()
@@ -834,11 +862,11 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "open"]:
                 self._json(app.open(str(data["path"])))
             case ["api", "analyze"]:
-                self._json(analyze(app.framed(data["id"], int(data.get("turn", 0)), str(data.get("crop", ""))), str(data.get("corners", "")),
+                self._json(analyze(app.framed(data["id"], int(data.get("turn", 0)), str(data.get("crop", "")), bool(data.get("standard"))), str(data.get("corners", "")),
                                    str(data.get("shape", "auto")), float(data.get("start", 0)), float(data.get("end", 0))))
             case ["api", "screen"]:
                 self._json(app.screen(data["id"], float(data["time"]), str(data.get("corners", "")),
-                                      str(data.get("shape", "auto")), int(data.get("turn", 0)), str(data.get("crop", ""))))
+                                      str(data.get("shape", "auto")), int(data.get("turn", 0)), str(data.get("crop", "")), bool(data.get("standard"))))
             case ["api", "update", action]:
                 match action:
                     case "repository":
@@ -852,6 +880,8 @@ class Handler(BaseHTTPRequestHandler):
                     case _:
                         raise NotFound("Not found")
                 self._json(app.updater.view())
+            case ["api", "sound"]:
+                self._json(app.find_sound(data["id"], str(data["path"])).view())
             case ["api", "bars"]:
                 self._json({"crop": edit.find_bars(app.framed(data["id"], int(data.get("turn", 0)), ""))})
             case ["api", "scenes"]:

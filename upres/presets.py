@@ -8,7 +8,7 @@ from . import components
 from .pipeline import Settings, SettingsError
 
 # These belong to one video, not to a kind of video.
-_PER_VIDEO = {"corners", "start", "end", "device", "tile", "turn", "crop", "parts"}
+_PER_VIDEO = {"corners", "start", "end", "device", "tile", "turn", "crop", "parts", "sound"}
 
 # Starting points. Whatever they leave out has its default value, except the file format.
 READY_MADE = {

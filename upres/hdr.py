@@ -1,4 +1,4 @@
-"""Turns ordinary video into HDR10: brighter highlights, for screens that can show them.
+"""Turns ordinary video into HDR10: brighter highlights, for screens that can show them. And the other way around.
 
 Ordinary video tops out at the brightness of white paper. What lies near the top, such as lamps,
 sky and reflections, is given back some of the range that was squeezed out. Everything up to
@@ -35,12 +35,49 @@ def convert(rgb: np.ndarray, peak: int) -> np.ndarray:
     return pq((light * PAPER * (1 + (peak / PAPER - 1) * rise)) @ _TO_BT2020.T)
 
 
+def nits(codes: np.ndarray, hybrid: bool) -> np.ndarray:
+    """The light that HDR codes from 0 to 1 stand for, as PQ or as ``hybrid`` log-gamma on a screen of 1000 nits."""
+    codes = np.clip(np.asarray(codes, np.float64), 0, 1)
+    if not hybrid:
+        y = codes ** (1 / 78.84375)
+        return 10000 * (np.maximum(y - 0.8359375, 0) / (18.8515625 - 18.6875 * y)) ** (1 / 0.1593017578125)
+    scene = np.where(codes <= 0.5, codes ** 2 / 3, (np.exp((codes - 0.55991073) / 0.17883277) + 0.28466892) / 12)
+    return 1000 * scene * np.maximum(scene @ _LUMA_2020, 1e-9)[..., None] ** 0.2
+
+
+_LUMA, _LUMA_2020 = np.array([0.2126, 0.7152, 0.0722]), np.array([0.2627, 0.6780, 0.0593])
+_BRIGHTEST, _SHOULDER = 1000 / PAPER, 0.5       # brighter light becomes white, and above this it is squeezed
+
+
+def flatten(codes: np.ndarray, hybrid: bool) -> np.ndarray:
+    """HDR codes to ordinary colors from 0 to 1. Up to middle brightness, it is the opposite of ``convert``."""
+    light = nits(codes, hybrid) / PAPER @ np.linalg.inv(_TO_BT2020).T
+    luma = np.clip(light @ _LUMA, 0, None)[..., None]
+    # Colors that an ordinary screen cannot show get paler, rather than another hue.
+    lowest = light.min(axis=-1, keepdims=True)
+    light = np.where(lowest < 0, luma + (light - luma) * luma / np.maximum(luma - lowest, 1e-9), light)
+    top = np.maximum(light.max(axis=-1, keepdims=True), 1e-9)
+    over, most = np.clip((top - _SHOULDER) / (1 - _SHOULDER), 0, None), (_BRIGHTEST - _SHOULDER) / (1 - _SHOULDER)
+    squeezed = np.where(over > 0, _SHOULDER + (1 - _SHOULDER) * over * (1 + over / most ** 2) / (1 + over), top)
+    return np.clip(light * np.minimum(squeezed, 1) / top, 0, 1) ** (1 / 2.4)
+
+
+@functools.cache
+def flat_table(hybrid: bool) -> str:
+    """``flatten`` as a ``.cube`` file, which FFmpeg applies while it reads."""
+    return _cube(lambda codes: flatten(codes, hybrid))
+
+
 @functools.cache
 def table(peak: int) -> str:
     """The conversion as a ``.cube`` file, which FFmpeg applies while it encodes."""
+    return _cube(lambda rgb: convert(rgb, peak))
+
+
+def _cube(change) -> str:
     axis = np.linspace(0, 1, GRID)
     blue, green, red = np.meshgrid(axis, axis, axis, indexing="ij")   # red changes fastest
-    values = convert(np.stack([red, green, blue], axis=-1).reshape(-1, 3), peak)
+    values = change(np.stack([red, green, blue], axis=-1).reshape(-1, 3))
     return f"LUT_3D_SIZE {GRID}\n" + "\n".join("%.6f %.6f %.6f" % tuple(v) for v in values) + "\n"
 
 

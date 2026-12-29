@@ -143,6 +143,7 @@ function showViews(settings) {
   const classes = document.body.classList;
   classes.toggle("filmed", Boolean(filmed));
   classes.toggle("framed", Boolean(turn || crop || cropping));
+  classes.toggle("bright", Boolean(media?.hdr));
   classes.toggle("matching", Boolean(filmed || settings.match));
   classes.toggle("parted", edits?.parts.length > 1);
   if (!filmed) fold($("screen"), false);   // there is nothing to fold yet
@@ -150,6 +151,7 @@ function showViews(settings) {
   for (const [section, summary] of folding) {
     const here = used.filter((name) => section.contains(form.elements[name])).map((name) => describe(name, settings[name]));
     if (section.id === "frame") here.push(...(turn ? [`Turned ${turn}°`] : []), ...(crop ? ["Cropped"] : []));
+    if (section.id === "sound" && edits?.sound && media.audio) here.unshift(`From ${edits.sound.name}`);
     if (section.id === "output") here.unshift(...(here.some((text) => text.startsWith(names.codec)) ? [] : [app.codecs.find((c) => c.id === settings.codec).name]));
     summary.textContent = section.classList.contains("folded") && !basic() ? here.join(", ") : "";
     summary.title = summary.textContent;
@@ -188,16 +190,21 @@ const cornerText = (screen = filmed) => screen ? [...screen.corners.flat(), scre
 
 function readSettings() {
   const out = formValues();
-  return { ...fitting(out), corners: cornerText(), ...frame() };
+  return { ...fitting(out), corners: cornerText(), sound: edits?.sound?.text ?? "", ...frame() };
 }
+
+/** Whether the open video is HDR and is not turned into standard video. */
+const staysHdr = () => Boolean(media?.hdr) && form.elements.hdr.value !== "standard";
+/** What the server has to know to read the picture as it is worked on. */
+const reading = () => ({ ...frame(), standard: Boolean(media?.hdr) && !staysHdr() });
 
 /** Leave out what does not apply to the open video. */
 function fitting(values) {
   const out = { ...values };
-  if (media?.hdr) {
+  if (staysHdr()) {
     for (const name of standardOnly) out[name] = name === "match" ? "" : 0;
     out.hdr = "off";
-  }
+  } else if (!media?.hdr && out.hdr === "standard") out.hdr = "off";
   if (out.match) out.auto_color = 0;   // measured from a good picture, there is nothing to guess
   if (!filmed) Object.assign(out, { banding: 0, screen_color: 0, room_light: 0, edges: 0, shape: "auto", follow: true });
   else if (out.follow) out.stabilize = 0;
@@ -270,10 +277,15 @@ function refreshSettings() {
   const codec = app.codecs.find((c) => c.id === settings.codec);
   form.elements.hardware.disabled = !codec.hardware;
   $("hardware-label").textContent = codec.hardware ? "Encode on the GPU" : `No GPU encoder for ${codec.name} here`;
-  form.elements.depth.disabled = settings.codec === "prores" || settings.hdr !== "off";
-  form.elements.hdr.disabled = Boolean(media?.hdr);
+  form.elements.depth.disabled = settings.codec === "prores" || settings.hdr !== "off" && settings.hdr !== "standard";
+  for (const option of form.elements.hdr.options) {
+    if (option.value === "off") option.text = media?.hdr ? "Keep HDR" : "Off";
+    else option.hidden = option.disabled = option.value === "standard" ? !media?.hdr && !batch : Boolean(media?.hdr);
+  }
+  if (form.elements.hdr.selectedOptions[0]?.disabled) form.elements.hdr.value = "off";
   $("hdr-note").hidden = settings.hdr === "off" && !media?.hdr;
-  $("hdr-note").textContent = media?.hdr ? "This video is HDR already, and stays that way."
+  $("hdr-note").textContent = settings.hdr === "standard" ? "Every color control works, and the result looks right on any screen."
+    : media?.hdr ? "The result stays HDR. Restoring blacks, matching and the color controls need standard color."
     : settings.codec === "h264" ? "H.264 cannot hold HDR. Choose another format."
     : hdrScreen.matches ? "Needs an HDR screen, and players show it wrong on others. Previews show it in HDR here."
     : "Needs an HDR screen, and players show it wrong on others. To preview it in HDR, turn on HDR in the display settings of Windows.";
@@ -283,7 +295,7 @@ function refreshSettings() {
   $("film-note").textContent = "Tiny fast things, such as rain or sparks, can be taken for dust. Check a short clip, and lower this if they vanish.";
 
   const extra = (name) => app.extras[name].ready ? "" : ` Downloads ${app.extras[name].megabytes} MB the first time.`;
-  form.elements.faces.disabled = Boolean(media?.hdr);
+  form.elements.faces.disabled = staysHdr();
   $("faces-note").hidden = !settings.faces;
   $("faces-note").textContent = "Rebuilds small and blurry faces. It can change how someone looks." + extra("faces");
   slider("flicker").hidden = !model && !settings.faces;
@@ -301,6 +313,14 @@ function refreshSettings() {
   $("sound").disabled = media ? !media.audio : false;
   $("sound-note").hidden = !media || Boolean(media.audio);
   $("listen").disabled = !media?.audio;
+  const other = edits?.sound;
+  $("sound-choose").disabled = !media;
+  $("sound-choose").textContent = other ? "Choose another" : "Use a better sound recording";
+  $("sound-remove").hidden = !other;
+  $("sound-other").hidden = $("sound-other-note").hidden = Boolean(media && !media.audio);
+  $("sound-other-note").textContent = !other ? "If you have the film itself or a cleaner recording of the same sound, it can replace this one. It is lined up by itself."
+    : media.duration - other.covers < 2 ? `Using the sound of ${other.name}.`
+    : `Using the sound of ${other.name} for ${clock(other.covers)} of ${clock(media.duration)}. The rest keeps its own.`;
 
   const { turn, crop } = frame();
   $("crop").textContent = cropping ? "Done" : "Crop";
@@ -313,12 +333,12 @@ function refreshSettings() {
   $("screen-toggle").textContent = filmed ? "Remove" : "Set up";
   $("screen-body").hidden = !filmed;
   $("corners-edit").textContent = cornering ? "Done" : "Adjust corners";
-  form.elements.banding.disabled = form.elements.screen_color.disabled = form.elements.edges.disabled = Boolean(media?.hdr);
-  form.elements.room_light.disabled = Boolean(media?.hdr) || !settings.screen_color;
+  form.elements.banding.disabled = form.elements.screen_color.disabled = form.elements.edges.disabled = staysHdr();
+  form.elements.room_light.disabled = staysHdr() || !settings.screen_color;
   form.elements.stabilize.disabled = Boolean(filmed && settings.follow);
 
-  $("color").disabled = Boolean(media?.hdr);
-  $("color-note").hidden = !media?.hdr;
+  for (const el of $("color").querySelectorAll("[type=range]")) el.disabled = staysHdr();
+  $("color-note").hidden = !staysHdr();
   const matched = Boolean(form.elements.match.value);
   $("match-add").disabled = $("match-more").disabled = $("match-trailer").disabled = !media;
   $("match-add").textContent = matched ? "Match again" : "Match a good picture";
@@ -327,7 +347,7 @@ function refreshSettings() {
   $("match-note").textContent = !matched ? "Go to a moment you have a good screenshot of, then choose or paste it. Or choose a trailer or clip, and its scenes are found by themselves."
     : matching.trailer ? `Colors measured from ${matching.pictures === 1 ? "one scene" : matching.pictures + " scenes"} of the trailer.`
     : matching.pictures > 1 ? `Colors measured from ${matching.pictures} good pictures.` : "Colors measured from a good picture. Two or three from different scenes work even better.";
-  form.elements.auto_color.disabled = matched;
+  form.elements.auto_color.disabled = matched || staysHdr();
 
   if (media) {
     const [w, h] = outputSize(settings.size);
@@ -336,7 +356,7 @@ function refreshSettings() {
   } else {
     $("size-note").textContent = "";
   }
-  $("export-note").textContent = media ? [outputSize(settings.size).join(" × "), codec.name, settings.hdr !== "off" ? "HDR" : "", drawn ? `${+to.toFixed(2)} fps` : ""].filter(Boolean).join(", ") : "";
+  $("export-note").textContent = media ? [outputSize(settings.size).join(" × "), codec.name, settings.hdr === "standard" ? "standard color" : settings.hdr !== "off" || media.hdr ? "HDR" : "", drawn ? `${+to.toFixed(2)} fps` : ""].filter(Boolean).join(", ") : "";
   showViews(settings);
 }
 
@@ -360,7 +380,7 @@ function showPresets() {
     return box;
   };
   const same = (preset) => Object.entries(presetValues(preset)).every(([name, value]) =>
-    !(name in now) || (typeof value === "number" && typeof now[name] === "number" ? Math.abs(value - now[name]) < 0.026 : String(value) === String(now[name])));
+    !(name in now) || (name === "hdr" && media?.hdr) || (typeof value === "number" && typeof now[name] === "number" ? Math.abs(value - now[name]) < 0.026 : String(value) === String(now[name])));
   const matching = app.presets.filter(same);
   const current = matching.find((p) => p.name === lastPreset) ?? matching.at(-1);
   const own = group("Saved by you", true);
@@ -386,8 +406,9 @@ async function usePreset(preset) {
   localStorage.setItem("upres.kind", lastPreset);
   $("findings").hidden = true;
   if (basic() && filmed && !preset.screen) removeScreen();
-  writeSettings(presetValues(preset));
+  writeSettings({ ...presetValues(preset), ...(media?.hdr && { hdr: preset.screen ? "standard" : form.elements.hdr.value }), ...(edits?.sound && noRepairs) });
   saveSettings();
+  if (media?.hdr) seek();
   expectScreen = preset.screen && !media;
   if (preset.screen && media && !filmed) await setUpScreen();
   else autoPreview();
@@ -441,6 +462,7 @@ form.addEventListener("change", (e) => {
   // These do not show in a still picture.
   const unseen = ["codec", "quality", "depth", "hardware", "fps", "slow", "flicker", "hiss", "hum", "echo", "level"];
   if (["hiss", "hum", "echo", "level"].includes(e.target.name)) stopListening();
+  if (e.target.name === "hdr" && media?.hdr) { cancelPreview(); seek(); }
   if (!unseen.includes(e.target.name)) autoPreview();
 });
 
@@ -594,9 +616,17 @@ async function upload(file) {
 
 const isPicture = (file) => file.type.startsWith("image/");
 
+/** Turn the open HDR video into standard video, for everything that is not possible in HDR. */
+function toStandard() {
+  writeSettings({ hdr: "standard" });
+  saveSettings();
+  seek();
+}
+$("color-standard").onclick = () => { cancelPreview(); toStandard(); autoPreview(); };
+
 async function matchPicture(file, more, trailer = false) {
   if (!media) throw new Error("Open the video first, and go to the moment that the picture shows.");
-  if (media.hdr) throw new Error("Matching works on standard video only. This one is HDR.");
+  if (staysHdr()) toStandard();
   const current = media, request = {};
   cancelPreview();
   notify("");
@@ -706,6 +736,7 @@ addEventListener("drop", (e) => {
   if (!files.length) return;
   if (files.every(isModel)) return attempt(addModels)(files);
   if (files.every(isPicture)) return attempt(matchPicture)(files[0], false);
+  if (files.every(isSound)) return program ? program.postMessageWithAdditionalObjects("dropsound", files.slice(0, 1)) : attempt(swapSound)({ file: files[0] });
   if (program) return program.postMessageWithAdditionalObjects("drop", files);
   attempt(upload)(files[0]);
   if (files.length > 1) notify("Only the first video was opened. Use Open folder for more.");
@@ -780,6 +811,7 @@ program?.addEventListener("message", ({ data }) => {
   if (data.open) openPaths(data.open);
   if (data.folder) { $("folder").value = data.folder; rememberFolder(); }
   if (data.update) useUpdate(data.update);
+  if (data.sound) attempt(swapSound)({ path: data.sound });
 });
 
 // --- Viewer -------------------------------------------------------------------
@@ -1058,7 +1090,7 @@ function useScreen(data) {
 async function measureScreen(before) {
   const current = media;
   try {
-    const data = await api("screen", { id: media.id, time: position(), corners: cornerText(), shape: form.elements.shape.value, ...frame() });
+    const data = await api("screen", { id: media.id, time: position(), corners: cornerText(), shape: form.elements.shape.value, ...reading() });
     if (media === current && filmed) useScreen(data);
   } catch (e) {
     if (media === current && before) filmed = before;
@@ -1074,7 +1106,7 @@ const findScreen = attempt(async () => {
   button.disabled = $("corners-find").disabled = true;
   busy("Looking for the screen");
   try {
-    const data = await api("screen", { id: media.id, time: position(), shape: form.elements.shape.value, ...frame() });
+    const data = await api("screen", { id: media.id, time: position(), shape: form.elements.shape.value, ...reading() });
     if (media !== current) return;
     useScreen(data);
     $("screen-note").textContent = data.found ? "Check that the corners sit on the picture, and drag any that do not."
@@ -1102,9 +1134,10 @@ function editCorners(on) {
 async function setUpScreen() {
   await findScreen();
   if (!filmed) return;
+  if (staysHdr()) toStandard();   // its blacks and colors can only be restored that way
   // Starting points for what almost every recording of a screen suffers from.
   const now = formValues();
-  writeSettings({ banding: now.banding || 0.6, screen_color: now.screen_color || 1, echo: now.echo || 0.3 });
+  writeSettings({ banding: now.banding || 0.6, screen_color: now.screen_color || 1, echo: now.echo || (edits?.sound ? 0 : 0.3) });
   saveSettings();
 }
 function removeScreen() {
@@ -1149,8 +1182,9 @@ async function seek() {
   try {
     do {
       seekAgain = false;
-      const { turn, crop } = frame(), whole = cropping;
-      const before = await loadImage(`/api/still?id=${media.id}&t=${position()}&turn=${turn}&crop=${whole ? "" : crop}`);
+      const { turn, crop, standard } = reading(), whole = cropping;
+      const before = await loadImage(`/api/still?id=${media.id}&t=${position()}&turn=${turn}&crop=${whole ? "" : crop}&standard=${standard ? 1 : 0}`);
+      if (standard !== reading().standard) { seekAgain = true; continue; }
       if (whole !== cropping) { seekAgain = true; continue; }
       if (media !== current || seekAgain || watching) continue;
       stopVideo();
@@ -1172,13 +1206,13 @@ let allEdits = {};
 try { allEdits = JSON.parse(localStorage.getItem("upres.edits")) || {}; } catch { /* start fresh */ }
 let selected = { from: 0, to: 0 };   // parts, by number
 
-const newEdits = () => ({ turn: 0, crop: null, parts: [{ start: 0, end: media.duration, out: false, own: null }] });
+const newEdits = () => ({ turn: 0, crop: null, sound: null, parts: [{ start: 0, end: media.duration, out: false, own: null }] });
 function findEdits() {
   const found = allEdits[media.path];
   // Another video may have taken its place since.
   return found && Math.abs(found.parts?.at(-1)?.end - media.duration) < 0.01 ? found : newEdits();
 }
-const untouched = ({ turn, crop, parts }) => !turn && !crop && parts.length === 1 && !parts[0].out && !parts[0].own;
+const untouched = ({ turn, crop, sound, parts }) => !turn && !crop && !sound && parts.length === 1 && !parts[0].out && !parts[0].own;
 function saveEdits() {
   delete allEdits[media.path];
   if (!untouched(edits)) allEdits[media.path] = edits;
@@ -1198,7 +1232,7 @@ function framedSize(cropped = true) {
 }
 
 /** What is kept of a video, in the form of the server's settings. */
-function editsToSend({ turn, crop, parts }) {
+function editsToSend({ turn, crop, sound, parts }) {
   const kept = [];
   for (const { start, end, out, own } of parts) {
     const last = kept.at(-1);
@@ -1206,7 +1240,7 @@ function editsToSend({ turn, crop, parts }) {
     if (last && last.end === start && !last.own && !own) last.end = end;
     else kept.push({ start, end, own });
   }
-  const whole = { turn, crop: cropText(crop), start: 0, end: 0, parts: "" }, length = parts.at(-1).end;
+  const whole = { turn, crop: cropText(crop), sound: sound?.text ?? "", start: 0, end: 0, parts: "" }, length = parts.at(-1).end;
   if (kept.length === 1 && !kept[0].own) return { ...whole, start: kept[0].start, end: kept[0].end === length ? 0 : kept[0].end };
   return { ...whole, parts: JSON.stringify(kept.map(({ start, end, own }) => [start, end, own ? ownToSend(own) : {}])) };
 }
@@ -1392,7 +1426,7 @@ $("bars").onclick = attempt(async () => {
   const current = media;
   busy("Looking for black bars");
   let found;
-  try { found = await api("bars", { id: media.id, turn: edits.turn }); } finally { if (media === current) busy(""); }
+  try { found = await api("bars", { id: media.id, turn: edits.turn, standard: reading().standard }); } finally { if (media === current) busy(""); }
   if (media !== current) return;
   if (cropping) editCrop(false);
   if (!found.crop) return notify("There are no black bars around this video.");
@@ -1523,7 +1557,7 @@ const hdrScreen = matchMedia("(dynamic-range: high)");
 hdrScreen.onchange = () => { if (app) refreshSettings(); };
 /** What to ask for so that a preview can be shown in HDR. Empty if it cannot, or need not. */
 async function hdrCodec(clip) {
-  if (!hdrScreen.matches || !(media.hdr || form.elements.hdr.value !== "off")) return "";
+  if (!hdrScreen.matches || !(staysHdr() || !["off", "standard"].includes(readSettings().hdr))) return "";
   if (!clip) return "av1";    // a still has none, any will do
   const types = { av1: "av01.0.13M.10", h265: "hvc1.2.4.L153.B0" }, video = document.createElement("video");
   const codec = Object.keys(types).find((id) => video.canPlayType(`video/mp4; codecs="${types[id]}"`) === "probably");
@@ -1806,6 +1840,53 @@ function mixSound() {
 }
 $("hear-original").onchange = mixSound;
 
+// --- Sound from another file ---
+
+const noRepairs = { hiss: 0, hum: false, echo: 0, level: 0 };
+const isSound = (file) => file.type.startsWith("audio/") || /\.(m4a|mp3|wav|flac|aac|ogg|opus|wma|ac3|eac3|dts|mka)$/i.test(file.name);
+
+/** Use the sound of another file, given by its ``path``, or as a ``file`` from the browser. */
+async function swapSound({ path, file }) {
+  if (!media) throw new Error("Open the video first, and then the better recording of its sound.");
+  if (!media.audio) throw new Error("This video has no sound, so there is nothing to compare with.");
+  const current = media, request = {};
+  cancelPreview();
+  stopListening();
+  notify("");
+  preview = request;
+  busy("Reading the sound");
+  try {
+    let state = await (file ? send(file, "sound/upload", new URLSearchParams({ id: media.id })) : api("sound", { id: media.id, path }));
+    while (state.state === "running") {
+      busy(state.message);
+      await new Promise((r) => setTimeout(r, 200));
+      if (preview !== request) return;
+      state = await api("preview/" + state.id);
+    }
+    if (preview !== request || media !== current) return;
+    if (state.state === "failed") throw new Error(state.error);
+    if (state.state !== "done") return;
+    edits.sound = { text: state.found.sound, name: state.found.name, covers: state.found.covers };
+    saveEdits();
+    writeSettings(noRepairs);     // they were for the old sound
+    saveSettings();
+  } finally {
+    if (preview === request) { preview = null; busy(""); }
+  }
+}
+$("sound-choose").onclick = () => program ? program.postMessage(`sound ${media?.folder ?? ""}`) : $("sound-file").click();
+$("sound-file").onchange = attempt(async () => {
+  const [file] = $("sound-file").files;
+  $("sound-file").value = "";
+  if (file) await swapSound({ file });
+});
+$("sound-remove").onclick = () => {
+  edits.sound = null;
+  stopListening();
+  saveEdits();
+  refreshSettings();
+};
+
 $("listen").onclick = attempt(async () => {
   if (playing) return stopListening();
   const current = playing = { context: new AudioContext(), gains: [] };
@@ -1844,11 +1925,11 @@ $("analyze").onclick = attempt(async () => {
   button.textContent = "Measuring";
   try {
     const [part] = selectedParts(), only = part.own ? { start: part.start, end: part.end } : {};   // a part with its own settings is judged by itself
-    const result = await api("analyze", { id: media.id, corners: cornerText(), shape: form.elements.shape.value, ...frame(), ...only });
+    const result = await api("analyze", { id: media.id, corners: cornerText(), shape: form.elements.shape.value, ...reading(), ...only });
     if (media !== current) return;
     $("findings").textContent = "Found: " + result.findings.join(", ").toLowerCase() + ".";
     $("findings").hidden = false;
-    writeSettings(result.settings);
+    writeSettings({ ...result.settings, ...(edits.sound && noRepairs) });
     saveSettings();
     autoPreview();
   } finally {

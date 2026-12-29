@@ -232,7 +232,7 @@
 
     <fieldset id="color" data-fold data-basic>
       <legend>Color <button type="button" id="color-reset" class="link">Reset</button></legend>
-      <p id="color-note" class="note" data-basic hidden>These controls work on standard video only. This one is HDR.</p>
+      <p id="color-note" class="note" data-basic hidden>This video is HDR, and these controls need standard color. <button type="button" class="link" id="color-standard">Convert it</button></p>
       <div class="group wrap" data-basic="matching">
         <button type="button" class="quiet" id="match-add" title="Measures the right colors from a screenshot of the same moment, and uses them for the whole video">Match a good picture</button>
         <button type="button" class="quiet" id="match-trailer" title="Finds the scenes that a trailer or clip in good quality shares with this video, and measures the right colors from all of them">Match a trailer</button>
@@ -281,6 +281,12 @@
     <fieldset id="sound" data-fold data-basic>
       <legend>Sound <button type="button" id="listen" class="link">Listen</button></legend>
       <p id="sound-note" class="note" data-basic hidden>This video has no sound.</p>
+      <p id="sound-other-note" class="note" data-basic></p>
+      <div class="group wrap" data-basic id="sound-other">
+        <button type="button" class="quiet" id="sound-choose" title="Lines up the sound of another file with this video, and uses it instead">Use a better sound recording</button>
+        <button type="button" class="quiet" id="sound-remove" hidden>Remove this sound</button>
+      </div>
+      <input type="file" id="sound-file" accept="audio/*,video/*,.mkv,.mka,.flac,.opus,.ac3,.dts,.ts,.m2ts" hidden>
       <div data-basic data-slider="hiss" data-label="Reduce hiss and noise"></div>
       <label class="check"><input type="checkbox" name="hum"> Remove mains hum</label>
       <div data-slider="echo" data-label="Reduce room echo"></div>
@@ -303,14 +309,15 @@
           <option value="8">8-bit</option>
           <option value="10">10-bit</option>
         </select></label>
-      <label class="row"><span>HDR</span>
+      <label class="row" data-basic="bright"><span>HDR</span>
         <select name="hdr">
           <option value="off">Off</option>
+          <option value="standard">Convert to standard color</option>
           <option value="400">Subtle highlights</option>
           <option value="600">Bright highlights</option>
           <option value="1000">Very bright highlights</option>
         </select></label>
-      <p id="hdr-note" class="note" hidden></p>
+      <p id="hdr-note" class="note" data-basic="bright" hidden></p>
       <label class="check"><input type="checkbox" name="hardware"> <span id="hardware-label">Encode on the GPU</span></label>
       <label class="stack" data-basic><span>Save in</span>
         <span class="with-button"><input type="text" id="folder" spellcheck="false" autocomplete="off">
