@@ -94,6 +94,15 @@ def test_the_joins_do_not_show(short, tmp_path, decode, changes, rate, suffix):
     assert ffmpeg.probe(str(parted)).duration == pytest.approx(ffmpeg.probe(str(whole)).duration, abs=0.05)
 
 
+def test_unusual_names(moving, tmp_path):
+    folder = tmp_path / "it's #1 & 100% [new]"
+    folder.mkdir()
+    clip = folder / "Clip #20 é%20d.mp4"
+    clip.write_bytes(open(moving(), "rb").read())
+    target = process(str(clip), folder / "Clip #20 é%20d_clean.mp4", Settings(model="none", size="1x", **FAST))
+    assert ffmpeg.probe(target).frames == 100 and sorted(f.name for f in folder.iterdir()) == sorted([clip.name, target.name])
+
+
 def test_skipping_frames_gives_the_ones_that_follow(moving):
     for suffix, mode in (("mp4", "off"), ("mkv", "off"), ("ts", "off"), ("avi", "off"), ("mp4", "double"), ("mp4", "telecine")):
         info, cleanup = ffmpeg.probe(moving("30000/1001", suffix)), ffmpeg.Cleanup(mode)

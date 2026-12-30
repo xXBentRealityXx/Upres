@@ -687,11 +687,13 @@ def assemble(target: Path, folder: Path, pieces: list[tuple[Path, int]], info: V
     for path, count in pieces:
         frames += count
         now = round(frames / fps * 1_000_000)
-        lines += [f"file {path.relative_to(folder).as_posix()}", f"duration {(now - before) // 1_000_000}.{(now - before) % 1_000_000:06}"]
+        # Next to a list whose path has a "#", FFmpeg would look for relative names in the wrong folder.
+        name = os.path.abspath(path).replace("'", "'\\''")
+        lines += [f"file 'file:{name}'", f"duration {(now - before) // 1_000_000}.{(now - before) % 1_000_000:06}"]
         before = now
     listing = folder / "pieces.txt"
     listing.write_text("\n".join(lines), encoding="utf-8")
-    args = ["-y", "-f", "concat", "-i", str(listing)]
+    args = ["-y", "-f", "concat", "-safe", "0", "-i", str(listing)]
     if start > 0:
         args += ["-ss", f"{start:.6f}"]
     if duration is not None:
