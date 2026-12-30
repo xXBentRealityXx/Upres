@@ -7,9 +7,12 @@ the network sees the corrected picture.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import cv2
 import numpy as np
+
+from . import strips
 
 _LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 _X = np.linspace(0, 1, 65536, dtype=np.float32)
@@ -133,10 +136,12 @@ class ColorGrade:
     """Stateful grader. Automatic values drift smoothly within a shot and reset at cuts."""
 
     def __init__(self, *, auto: float = 0, brightness: float = 0, contrast: float = 0, saturation: float = 0,
-                 warmth: float = 0, blacks: float = 0, reds: float = 0, fps: float = 25):
+                 warmth: float = 0, blacks: float = 0, reds: float = 0, fps: float = 25,
+                 card: Callable | None = None):
+        """``card`` is an ``oncard.Color``."""
         self.auto, self.brightness, self.contrast = auto, brightness, contrast
         self.saturation, self.warmth = saturation, warmth
-        self.blacks, self.reds = blacks, reds
+        self.blacks, self.reds, self._card = blacks, reds, card
         self.active = any((auto, brightness, contrast, saturation, warmth, blacks, reds))
         self._step = 1 - np.exp(-1 / max(1.0, 1.5 * fps))  # settles over about 1.5 seconds
         self._current: np.ndarray | None = None
@@ -199,11 +204,22 @@ class ColorGrade:
             values = _IDENTITY + (measured - _IDENTITY) * self.auto
             # At full strength the darkest part of the picture becomes true black.
             values[0:3] = np.maximum(values[0:3], np.minimum(measured[10:13], 0.4) * self.blacks)
-        frame = cv2.LUT(frame, self._curves(values))
         extra, reds = float(values[8]), float(values[9]) + self.reds
-        if self.saturation or extra > 0.01 or reds > 0.01:
-            frame = _saturate(frame, self.saturation, extra, reds)
-        return frame
+        curves, colorful = self._curves(values), bool(self.saturation or extra > 0.01 or reds > 0.01)
+
+        def here() -> np.ndarray:
+            out = np.empty_like(frame)
+
+            def work(top: int, bottom: int):
+                part = cv2.LUT(frame[top:bottom], curves)
+                out[top:bottom] = _saturate(part, self.saturation, extra, reds) if colorful else part
+
+            strips.each(frame.shape, frame.itemsize, work)
+            return out
+
+        if self._card and colorful:     # the curves alone are quick
+            return self._card(here, frame, curves, self.saturation, extra + max(self.saturation, 0) * 0.9, max(reds, 0))
+        return here()
 
 
 def _saturate(frame: np.ndarray, manual: float, extra: float, reds: float) -> np.ndarray:

@@ -11,9 +11,12 @@ import collections
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from typing import Callable
 
 import cv2
 import numpy as np
+
+from . import strips
 
 
 def _peak(frame: np.ndarray) -> float:
@@ -53,14 +56,39 @@ class _Motion:
         if self._grid is None or self._grid[0].shape != (height, width):
             self._grid = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
         scale = (width / flow.shape[1], height / flow.shape[0])
-        # Ignore sub-tenth-pixel jitter: resampling static areas would only soften them.
-        still = (np.abs(flow).max(axis=2) < 0.1)
-        if still.any():
-            flow = flow.copy()
-            flow[still] = 0
+        flow = _settled(flow)
         if flow.shape[:2] != (height, width):
             flow = cv2.resize(flow, (width, height), interpolation=cv2.INTER_LINEAR)
         return self._grid[0] + flow[..., 0] * scale[0], self._grid[1] + flow[..., 1] * scale[1]
+
+
+def _settled(flow: np.ndarray) -> np.ndarray:
+    """Ignores jitter below a tenth of a pixel: resampling static areas would only soften them."""
+    still = (np.abs(flow).max(axis=2) < 0.1)
+    if still.any():
+        flow = flow.copy()
+        flow[still] = 0
+    return flow
+
+
+def _scaled(flow: np.ndarray, frame: np.ndarray) -> np.ndarray:
+    """The flow with distances in pixels of ``frame``."""
+    return _settled(flow) * np.array([frame.shape[1] / flow.shape[1], frame.shape[0] / flow.shape[0]], np.float32)
+
+
+class _Moved:
+    """Pulls another frame into alignment, strip by strip."""
+
+    def __init__(self, flow: np.ndarray, other: np.ndarray):
+        height, width = other.shape[:2]
+        self._other, self._flow = other, strips.Enlarged(_scaled(flow, other), width, height)
+        self._across = np.zeros((1, width, 2), np.float32)
+        self._across[0, :, 0] = np.arange(width)
+
+    def rows(self, top: int, bottom: int) -> np.ndarray:
+        places = self._flow.rows(top, bottom) + self._across
+        places[..., 1] += np.arange(top, bottom, dtype=np.float32)[:, None]
+        return cv2.remap(self._other, places, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
 def _spatial_noise(luma: np.ndarray) -> float:
@@ -81,8 +109,9 @@ class TemporalDenoiser:
     Frames are independent of each other, so several are worked on at once.
     """
 
-    def __init__(self, strength: float):
-        self.strength = float(np.clip(strength, 0, 1))
+    def __init__(self, strength: float, card: Callable | None = None):
+        """``card`` is an ``oncard.Denoise``."""
+        self.strength, self._card = float(np.clip(strength, 0, 1)), card
         self.radius = 0 if self.strength <= 0 else 1 if self.strength < 0.35 else 2 if self.strength < 0.8 else 3
         self._window: collections.deque = collections.deque(maxlen=2 * self.radius + 1)
         self._next = 0   # index within the window of the next frame to emit
@@ -129,11 +158,19 @@ class TemporalDenoiser:
         if not hasattr(self._local, "motion"):
             self._local.motion = _Motion()
         motion = self._local.motion
+        flows = [motion.flow(luma, other_luma) for _, other_luma in neighbours]
+        others, limit = [other for other, _ in neighbours], 3.0 * _spatial_noise(luma) + 0.6
+        here = lambda: self._average(motion, frame, others, flows, limit)  # noqa: E731
+        if self._card and len(others) == 2 * self.radius:
+            return self._card(here, frame, others, [_scaled(flow, frame) for flow in flows], limit, self.strength)
+        return here()
+
+    def _average(self, motion: _Motion, frame, others, flows, limit) -> np.ndarray:
         height, width = frame.shape[:2]
         to_levels = 255.0 / _peak(frame)
         aligned, differences = [], []
-        for other, other_luma in neighbours:
-            x, y = motion.maps(motion.flow(luma, other_luma), width, height)
+        for other, flow in zip(others, flows):
+            x, y = motion.maps(flow, width, height)
             moved = cv2.remap(other, x, y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
             gap = cv2.transform(cv2.absdiff(frame, moved).astype(np.float32),
                                 np.full((1, 3), to_levels / 3, np.float32))
@@ -143,7 +180,7 @@ class TemporalDenoiser:
         # What aligned frames typically differ by *is* the noise, whatever its character. The
         # spatial estimate caps it so that failed alignment is not mistaken for noise.
         typical = float(np.median([np.percentile(d[::4, ::4], 40) for d in differences]))
-        level = min(typical, 3.0 * _spatial_noise(luma) + 0.6)
+        level = min(typical, limit)
         full = max(level, 0.3) * (1.0 + 0.5 * self.strength)
         none = full * (1.4 + 0.8 * self.strength)
 
@@ -165,8 +202,9 @@ class FlickerReducer:
     are plausible in the current frame.
     """
 
-    def __init__(self, strength: float):
-        self.strength = float(np.clip(strength, 0, 1)) * 0.75
+    def __init__(self, strength: float, card: Callable | None = None):
+        """``card`` is an ``oncard.Flicker``."""
+        self.strength, self._card = float(np.clip(strength, 0, 1)) * 0.75, card
         self._motion = _Motion()
         self._previous = None
 
@@ -187,14 +225,24 @@ class FlickerReducer:
             self._previous = (luma, output)
             return output
 
-        height, width = output.shape[:2]
-        x, y = self._motion.maps(flow, width, height)
-        moved = cv2.remap(old_output, x, y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-        kernel = np.ones((5, 5), np.uint8)
-        moved = cv2.min(cv2.max(moved, cv2.erode(output, kernel)), cv2.dilate(output, kernel))
-        weight = cv2.resize(weight, (width, height), interpolation=cv2.INTER_LINEAR)
-        result = blend(output, moved, weight)
+        here = lambda: self._steadied(output, old_output, flow, weight)  # noqa: E731
+        result = self._card(here, output, old_output, _scaled(flow, output), weight) if self._card else here()
         self._previous = (luma, result)
+        return result
+
+    @staticmethod
+    def _steadied(output: np.ndarray, old_output: np.ndarray, flow: np.ndarray, weight: np.ndarray) -> np.ndarray:
+        height, width = output.shape[:2]
+        moved, weights = _Moved(flow, old_output), strips.Enlarged(weight, width, height)
+        kernel, result = np.ones((5, 5), np.uint8), np.empty_like(output)
+
+        def work(top: int, bottom: int):
+            before = min(top, 2)
+            around, rows = output[top - before:bottom + 2], slice(before, before + bottom - top)
+            old = cv2.min(cv2.max(moved.rows(top, bottom), cv2.erode(around, kernel)[rows]), cv2.dilate(around, kernel)[rows])
+            result[top:bottom] = blend(output[top:bottom], old, weights.rows(top, bottom))
+
+        strips.each(output.shape, output.itemsize, work)
         return result
 
 
@@ -204,7 +252,8 @@ def blend(a: np.ndarray, b: np.ndarray, weight) -> np.ndarray:
         return cv2.addWeighted(a, 1.0 - weight, b, float(weight), 0)
     if a.dtype == np.uint8:
         return cv2.blendLinear(a, b, 1.0 - weight, weight)
-    return _to_integer(cv2.blendLinear(a.astype(np.float32), b.astype(np.float32), 1.0 - weight, weight), a.dtype)
+    change = cv2.multiply(cv2.subtract(b, a, dtype=cv2.CV_32F), cv2.merge([weight] * 3))
+    return cv2.add(a, change, dtype=cv2.CV_16U)
 
 
 def resize(frame: np.ndarray, width: int, height: int) -> np.ndarray:

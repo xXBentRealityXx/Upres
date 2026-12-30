@@ -96,6 +96,7 @@ class Job:
         return {"id": self.id, "path": self.path, "source": Path(self.path).name, "joined": len(self.more), "target": str(self.target),
                 "name": self.target.name, "state": self.state, "error": self.error, "message": p.message,
                 "done": p.done, "total": p.total, "fps": round(p.fps, 2), "eta": p.eta,
+                "steps": [[name, round(1000 * seconds, 1)] for name, seconds in p.steps],
                 "pausing": self.state == "running" and self.pause.is_set(), "thumbnail": self.thumbnail is not None}
 
     def model_ids(self) -> set[str]:
@@ -426,6 +427,8 @@ class App:
                     self._remember()
                 pipeline.process(job.clips, job.target, on_progress=progress,
                                  on_frame=frame, cancel=job.cancel, pause=job.pause)
+                if job.progress.steps:
+                    print(f"{job.target.name}: {pipeline.describe(job.progress.steps)}", file=sys.stderr)    # ends up in the log
                 state = "done"
             except Cancelled:
                 state = "cancelled"

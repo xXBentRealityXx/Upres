@@ -66,7 +66,7 @@ class _MotionGraph(_Graph):
         return self.op("Resize", x, "", self.f32([1, 1, factor, factor]), mode="linear",
                        coordinate_transformation_mode=mode)
 
-    def warp(self, x: str, flow: str, height: int, width: int, padding: str) -> str:
+    def warp(self, x: str, flow: str, height: int, width: int, padding: str, mode: str = "bilinear") -> str:
         """Pull ``x`` into place along a 32-bit flow, given in pixels."""
         across = np.linspace(-1, 1, width, dtype=np.float32).reshape(1, 1, 1, width)
         down = np.linspace(-1, 1, height, dtype=np.float32).reshape(1, 1, height, 1)
@@ -74,7 +74,7 @@ class _MotionGraph(_Graph):
         gy = self.op("Add", self.op("Mul", self.cut(flow, 1, 1, 2), self.f32(2 / (height - 1))), self.f32(down))
         grid = self.op("Transpose", self.op("Concat", gx, gy, axis=1), perm=[0, 2, 3, 1])
         # GridSample exists only in 32-bit on NVIDIA cards.
-        return self.op("GridSample", x, grid, mode="bilinear", padding_mode=padding, align_corners=1)
+        return self.op("GridSample", x, grid, mode=mode, padding_mode=padding, align_corners=1)
 
 
 # --- Multi-frame upscaling (BasicVSR and RealBasicVSR) ----------------------------

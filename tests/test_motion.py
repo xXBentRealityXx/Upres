@@ -290,7 +290,8 @@ def test_faces_are_refused_for_hdr(make):
 
 # --- reading older checkpoints ---
 
-def test_older_checkpoint_format(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["_rebuild_tensor_v2", "_rebuild_tensor"])     # the second one is from 2017
+def test_older_checkpoint_format(tmp_path, monkeypatch, name):
     monkeypatch.undo()
     torch, utils = types.ModuleType("torch"), types.ModuleType("torch._utils")
 
@@ -298,7 +299,7 @@ def test_older_checkpoint_format(tmp_path, monkeypatch):
         def __init__(self, key, data):
             self.key, self.data = key, data
 
-    def _rebuild_tensor_v2(*_args):
+    def rebuild(*_args):
         raise AssertionError
 
     class Tensor:
@@ -306,11 +307,12 @@ def test_older_checkpoint_format(tmp_path, monkeypatch):
             self.args = (storage, *shape)
 
         def __reduce__(self):
-            return _rebuild_tensor_v2, self.args
+            return rebuild, self.args
 
     FloatStorage.__module__, FloatStorage.__qualname__ = "torch", "FloatStorage"
-    _rebuild_tensor_v2.__module__, _rebuild_tensor_v2.__qualname__ = "torch._utils", "_rebuild_tensor_v2"
-    torch.FloatStorage, utils._rebuild_tensor_v2, torch._utils = FloatStorage, _rebuild_tensor_v2, utils
+    rebuild.__module__, rebuild.__qualname__, rebuild.__name__ = "torch._utils", name, name
+    torch.FloatStorage, torch._utils = FloatStorage, utils
+    setattr(utils, name, rebuild)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch._utils", utils)
 

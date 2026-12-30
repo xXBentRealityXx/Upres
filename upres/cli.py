@@ -279,7 +279,7 @@ def _run(args, argv: list[str] | None) -> int:
         return 1
     if kept:
         options["parts"] = json.dumps(kept)
-    failures, clips = 0, []
+    failures, clips, latest = 0, [], []
 
     def show(p):
         if p.message == "Processing":
@@ -288,6 +288,7 @@ def _run(args, argv: list[str] | None) -> int:
         else:
             text = p.message
         print(f"\r{text:<70}", end="", file=sys.stderr, flush=True)
+        latest[:] = p.steps or latest
 
     def export(source: str, made_from, settings):
         """``made_from`` is one video or a list of clips."""
@@ -304,6 +305,8 @@ def _run(args, argv: list[str] | None) -> int:
             raise pipeline.SettingsError(f"{target} already exists. Use --overwrite to replace it.")
         pipeline.process(made_from, target, settings, on_progress=show)
         print(file=sys.stderr)
+        if latest:
+            print(pipeline.describe(latest), file=sys.stderr)
         print(target)
 
     for source in map(str, sources):

@@ -71,6 +71,21 @@ settings for this part** and change what you like, such as brightness for a dark
 line marks parts with their own settings. Size, frame rate, sound and export settings are always
 shared.
 
+### What holds an export up
+
+All steps work at the same time, each on a different frame, so the slowest one sets the pace. The
+list of exports names it. Point at that line to see how long every step takes per frame. `upres-cli
+run` prints the same at the end. If the slowest step is the AI model, the graphics card is the limit.
+
+On NVIDIA cards, Upres can do three of the other steps on the graphics card too: noise reduction,
+flicker reduction and color correction. The first frames of each export are done both ways. The card
+gets a step only if the pictures match and it keeps up with the processor, and only if enough
+graphics memory is free. To keep these steps on the processor, set the environment variable
+`UPRES_CARD_STEPS` to `0`.
+
+Windows Task Manager shows little of this, because its 3D graph leaves out AI work. `nvidia-smi`
+in a terminal shows how busy the card really is.
+
 ### Pausing
 
 **Pause**, in the list of exports, stops the work and frees the graphics card, for a game for

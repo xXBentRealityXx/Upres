@@ -2058,7 +2058,9 @@ async function refreshJobs() {
     live.onclick = () => watch(job).catch((e) => notify(e.message));
     li.className = job.state;
     li.querySelector(".name").textContent = job.name;
-    li.querySelector(".status").textContent = jobStatus(job);
+    const slowest = job.state === "running" && job.message === "Processing" && !job.pausing && job.steps.length && job.done > 50;
+    li.querySelector(".status").textContent = jobStatus(job) + (slowest ? `. Slowest step: ${job.steps[0][0]}` : "");
+    li.querySelector(".status").title = job.steps?.length ? "Time per frame. All steps work at the same time, and the first one holds the others up.\n" + job.steps.filter(([, time]) => time >= 1).map(([name, time]) => `${name}: ${Math.round(time)} ms`).join("\n") : "";
     const bar = li.querySelector("progress");
     bar.hidden = job.state !== "running" && !(job.state === "waiting" && job.done);
     bar.value = job.total ? job.done / job.total : 0;

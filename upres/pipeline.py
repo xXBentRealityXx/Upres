@@ -7,6 +7,7 @@ encoder all work at once and memory use stays bounded however long the video is.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -26,7 +27,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, screen, screenlight, soundtrack, stabilize, trailer, unfinished
+from . import audio, deinterlace, edit, engine, faces, ffmpeg, film, ghosting, hdr, models, match, motion, oncard, screen, screenlight, soundtrack, stabilize, trailer, unfinished
 from .analyze import detect_interlacing
 from .color import ColorGrade, is_cut, layout
 from .temporal import FlickerReducer, Grain, TemporalDenoiser, blend, resize, sharpen
@@ -173,10 +174,10 @@ class Settings:
         return result
 
 
-def _color_grade(settings: Settings, fps: float = 25) -> ColorGrade:
+def _color_grade(settings: Settings, fps: float = 25, card=None) -> ColorGrade:
     return ColorGrade(auto=settings.auto_color, blacks=settings.blacks, reds=settings.reds,
                       brightness=settings.brightness, contrast=settings.contrast,
-                      saturation=settings.saturation, warmth=settings.warmth, fps=fps)
+                      saturation=settings.saturation, warmth=settings.warmth, fps=fps, card=card)
 
 
 @dataclass(frozen=True)
@@ -290,11 +291,13 @@ def make_plan(info: ffmpeg.VideoInfo, settings: Settings, shared: Shared | None 
 class _Finisher:
     """Turns a cleaned source frame and its AI version into the final picture."""
 
-    def __init__(self, settings: Settings, width: int, height: int, face_network: faces.FaceNetwork | None):
+    def __init__(self, settings: Settings, width: int, height: int, face_network: faces.FaceNetwork | None,
+                 card=None, watch: "Stopwatch | None" = None):
         self.settings, self.width, self.height = settings, width, height
         self.faces = faces.FaceRestorer(settings.faces, face_network)
         invents = settings.model != "none" or self.faces.strength > 0
-        self.flicker = FlickerReducer(settings.flicker if invents else 0)
+        self.flicker = FlickerReducer(settings.flicker if invents else 0, card)
+        self._watch = watch or Stopwatch()
         self._layout = None
 
     def __call__(self, source: np.ndarray, enhanced: np.ndarray | None) -> np.ndarray:
@@ -306,9 +309,12 @@ class _Finisher:
                 frame = blend(frame, resize(source, self.width, self.height), self.settings.original)
         if self.faces.strength > 0:
             now = layout(source)
-            frame = self.faces(source, frame, self._layout is None or is_cut(self._layout, now))
+            with self._watch.step("Faces"):
+                frame = self.faces(source, frame, self._layout is None or is_cut(self._layout, now))
             self._layout = now
-        return sharpen(self.flicker(source, frame), self.settings.sharpen)
+        with self._watch.step("Flicker reduction"):
+            frame = self.flicker(source, frame)
+        return sharpen(frame, self.settings.sharpen)
 
 
 @dataclass
@@ -524,9 +530,48 @@ class Progress:
     total: int = 0
     fps: float = 0.0
     eta: float | None = None
+    steps: list[tuple[str, float]] = dataclasses.field(default_factory=list)    # see Stopwatch.steps
+
+
+def describe(steps: list[tuple[str, float]]) -> str:
+    return "Time per frame, slowest step first: " + ", ".join(f"{name} {1000 * seconds:.0f} ms" for name, seconds in steps if seconds > 0.0005)
 
 
 _END = object()
+
+
+class Stopwatch:
+    """Measures how long each step works on a frame. All steps work at once and wait for the slowest one, which does not count."""
+
+    def __init__(self):
+        self._spent: dict[tuple[int, str], float] = {}
+        self._now = threading.local()
+
+    def _switch(self, name: str | None) -> str | None:
+        now, before = time.monotonic(), getattr(self._now, "name", None)
+        if before:
+            key = threading.get_ident(), before
+            self._spent[key] = self._spent.get(key, 0.0) + now - self._now.since
+        self._now.name, self._now.since = name, now
+        return before
+
+    @contextlib.contextmanager
+    def step(self, name: str | None):
+        """What is done inside belongs to this step, and to none of those around it. None is for waiting."""
+        before = self._switch(name)
+        try:
+            yield
+        finally:
+            self._switch(before)
+
+    def steps(self, frames: int) -> list[tuple[str, float]]:
+        """The seconds per frame of each step, with those first that hold the others up."""
+        spent = dict(self._spent)
+        threads: dict[int, float] = {}
+        for (thread, _name), seconds in spent.items():
+            threads[thread] = threads.get(thread, 0.0) + seconds
+        order = sorted(spent, key=lambda key: (-threads[key[0]], -spent[key]))
+        return [(name, spent[thread, name] / max(1, frames)) for thread, name in order]
 
 
 class _Runner:
@@ -537,35 +582,39 @@ class _Runner:
         self.cancelled = cancelled
         self.error: BaseException | None = None
         self.threads: list[threading.Thread] = []
+        self.watch = Stopwatch()
 
     def halted(self) -> bool:
         return self.stop.is_set() or self.cancelled()
 
     def put(self, q: queue.Queue, item):
-        while True:
-            if self.halted():
-                raise Cancelled
-            try:
-                return q.put(item, timeout=0.1)
-            except queue.Full:
-                pass
+        with self.watch.step(None):
+            while True:
+                if self.halted():
+                    raise Cancelled
+                try:
+                    return q.put(item, timeout=0.1)
+                except queue.Full:
+                    pass
 
     def items(self, q: queue.Queue):
         while True:
             if self.halted():
                 raise Cancelled
             try:
-                item = q.get(timeout=0.1)
+                with self.watch.step(None):
+                    item = q.get(timeout=0.1)
             except queue.Empty:
                 continue
             if item is _END:
                 return
             yield item
 
-    def start(self, work: Callable[[], None]):
+    def start(self, work: Callable[[], None], name: str):
         def guarded():
             try:
-                work()
+                with self.watch.step(name):
+                    work()
             except Cancelled:
                 self.stop.set()
             except BaseException as e:
@@ -726,7 +775,7 @@ def _process_parts(clips: list[edit.Clip], parts: list[edit.Clip], target: Path,
         part = Progress("Loading model", own.frames, count)
 
         def tell(_p=None, part=part, number=number, before=before):
-            status.done, status.fps = before + part.done, part.fps
+            status.done, status.fps, status.steps = before + part.done, part.fps, part.steps
             status.eta = (status.total - status.done) / part.fps if part.fps else None
             status.message = part.message if part.message == "Processing" else f"Part {number} of {len(parts)}: {part.message}"
             report(status)
@@ -851,13 +900,15 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 work.add(piece.target, frames, grade_state)
 
         encoder = begin()
-        denoiser = TemporalDenoiser(settings.denoise)
+        watch, on_card = runner.watch, not compare     # clips to look at are too short for finding out what is faster
+        denoiser = TemporalDenoiser(settings.denoise, oncard.Denoise(settings.device) if settings.denoise > 0 and on_card else None)
         unmixer = ghosting.Ghosting(settings.ghosting, float(plan.fps))
         repairer = film.FilmRepair(settings.dust, settings.scratches)
-        finisher = _Finisher(settings, plan.width, plan.height, networks.faces)
+        finisher = _Finisher(settings, plan.width, plan.height, networks.faces,
+                             oncard.Flicker(settings.device) if settings.flicker > 0 and on_card else None, watch)
         grain = Grain(settings.grain, plan.width, plan.height)
         retimer = motion.Retimer(step, networks.interpolator, first)
-        grade = _color_grade(settings, float(plan.fps))
+        grade = _color_grade(settings, float(plan.fps), oncard.Color(settings.device) if plan.work_bits == 16 and on_card else None)
         if first and work.state["grade"]:
             grade.state = work.state["grade"]
         grades: collections.OrderedDict = collections.OrderedDict()   # its state before each recent frame
@@ -866,27 +917,37 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
             state = grades.get(entry(done))
             return state and [None if v is None else np.asarray(v).tolist() for v in state]
 
-        cleaned, graded, enhanced, completed, finished = (queue.Queue(maxsize=3) for _ in range(5))
+        came, unmixed, cleaned, graded, enhanced, completed, finished = (queue.Queue(maxsize=3) for _ in range(7))
 
-        def repair(frames):
-            for frame in frames:
-                for repaired in repairer.push(frame):
-                    for ready in denoiser.push(repaired):
-                        runner.put(cleaned, ready)
-
-        def clean():
+        def read():
             for index, frame in enumerate(decoder, first):
                 if paired and not raw:
                     originals.append(frame)
                 if surface:
-                    frame = surface(index, frame)
-                repair(unmixer.push(frame))
-                if runner.halted():
-                    raise Cancelled
-            repair(unmixer.flush())
-            for repaired in repairer.flush():
-                for ready in denoiser.push(repaired):
-                    runner.put(cleaned, ready)
+                    with watch.step("Screen correction"):
+                        frame = surface(index, frame)
+                runner.put(came, frame)
+            runner.put(came, _END)
+
+        def unmix():
+            for frame in runner.items(came):
+                for ready in unmixer.push(frame):
+                    runner.put(unmixed, ready)
+            for ready in unmixer.flush():
+                runner.put(unmixed, ready)
+            runner.put(unmixed, _END)
+
+        def repair():
+            def denoise(frames):
+                for frame in frames:
+                    with watch.step("Noise reduction"):
+                        done = denoiser.push(frame)
+                    for ready in done:
+                        runner.put(cleaned, ready)
+
+            for frame in runner.items(unmixed):
+                denoise(repairer.push(frame))
+            denoise(repairer.flush())
             for ready in denoiser.flush():
                 runner.put(cleaned, ready)
             runner.put(cleaned, _END)
@@ -901,7 +962,9 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 # Animation repeats frames a lot. Repeats skip both this step and the network.
                 repeated = previous is not None and np.array_equal(frame, previous)
                 if not repeated:
-                    previous, output = frame, grade(edges(matched(relight(frame))))
+                    with watch.step("Screen color"):
+                        lit = edges(matched(relight(frame)))
+                    previous, output = frame, grade(lit)
                 runner.put(graded, (output, repeated))
             runner.put(graded, _END)
 
@@ -987,7 +1050,8 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                 encoder.write(picture)
                 written += 1
                 if on_frame:
-                    on_frame(picture, before, settings.start + status.done / float(plan.output_fps * settings.slow))
+                    with watch.step("Live view"):
+                        on_frame(picture, before, settings.start + status.done / float(plan.output_fps * settings.slow))
                 status.done += 1
                 now = time.monotonic()
                 if now - last_report >= 0.25:
@@ -997,6 +1061,7 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                     recent.append((now, status.done))
                     status.total = max(status.total, status.done)
                     status.eta = (status.total - status.done) / status.fps if status.fps else None
+                    status.steps = watch.steps(status.done - finished_before)
                     status.message = "Processing"
                     report(status)
         def encode():
@@ -1010,8 +1075,9 @@ def _process(info: ffmpeg.VideoInfo, target: Path, settings: Settings, plan: Pla
                     encoder, last = None, encoder
                     closing.append(closer.submit(close, last, written, grade_at(status.done)))
 
-        for part in (clean, correct, enhance, finish, retime, encode):
-            runner.start(part)
+        for part, name in ((read, "Reading"), (unmix, "Remove ghosting"), (repair, "Dust and scratches"), (correct, "Color"), (enhance, "AI model"),
+                           (finish, "Finishing"), (retime, "Frame rate and grain"), (encode, "Saving")):
+            runner.start(part, name)
         runner.join()
         for done in closing:
             done.result()
